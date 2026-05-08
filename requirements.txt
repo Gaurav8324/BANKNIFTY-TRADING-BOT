@@ -1,0 +1,9 @@
+yfinance==0.2.38
+pandas==2.2.2
+numpy==1.26.4
+twilio==9.2.3
+python-dotenv==1.0.1
+schedule==1.2.2
+requests==2.32.3
+pytz==2024.1
+ta==0.11.0
