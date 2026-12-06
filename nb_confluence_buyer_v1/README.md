@@ -1,0 +1,593 @@
+# NB Confluence Buyer v1
+
+An intraday options-buying strategy for **Dhan Cloud**, built on Python 3.11, the DhanHQ v2 APIs and the official `dhanhq` SDK.
+
+- **When it trades:** NIFTY 50 or BANKNIFTY, when four independent signals agree on the same closed 5-minute candle.
+- **What it buys:** 1 lot of the at-the-money CE (bullish) or PE (bearish). It never sells options short.
+- **How it protects the trade:**
+  - A stop-loss order goes to the exchange right after the fill.
+  - The stop moves to breakeven, then trails.
+  - Everything is squared off by 15:15 IST.
+
+> [!WARNING]
+> **This places real orders.** `DRY_RUN = False` is the default. Once deployed with `TRADING_ENABLED=true`, the strategy sends live orders from your Dhan account.
+>
+> Run at least one full session with the Global Variable `DRY_RUN=true` first, and read the logs.
+>
+> This is software, not investment advice. No signal here, including the Kronos model, is proven to predict Indian index options. Options buyers can lose the whole premium.
+
+## Contents
+
+1. [DhanHQ details I was not sure of, and how the code handles each](#1-dhanhq-details-i-was-not-sure-of-and-how-the-code-handles-each)
+2. [What is in the ZIP](#2-what-is-in-the-zip)
+3. [Set it up on Dhan Cloud](#3-set-it-up-on-dhan-cloud)
+4. [Global Variables and the kill switch](#4-global-variables-and-the-kill-switch)
+5. [Schedule](#5-schedule)
+6. [How the strategy works](#6-how-the-strategy-works)
+7. [Configuration](#7-configuration)
+8. [Logs](#8-logs)
+9. [Run and test it on your own machine](#9-run-and-test-it-on-your-own-machine)
+10. [Assumptions and known limits](#10-assumptions-and-known-limits)
+11. [Sources](#11-sources)
+
+---
+
+## 1. DhanHQ details I was not sure of, and how the code handles each
+
+I checked Dhan's public documentation where I could. Where it is silent, the code either detects the behaviour at run time or falls back safely. In both cases it logs what it found.
+
+### The four you asked about
+
+#### 1. Does the intraday history API return open interest for index futures?
+
+**Documented:**
+- The intraday charts API (`/v2/charts/intraday`) accepts `"oi": true` for F&O instruments and returns an `open_interest` array.
+
+**Not documented:**
+- Whether every past 5-minute candle of NIFTY and BANKNIFTY futures carries OI.
+
+**What the code does:**
+- It always asks for history with `oi=true`.
+- At warm-up it checks the last 30 futures candles.
+
+| What the check finds | What S1 uses | When S1 can first fire |
+|---|---|---|
+| More than 90% of the 30 candles have OI > 0 | History OI | Immediately |
+| Fewer have OI | The live feed's OI at each candle close; if the feed has none, a REST Market Quote snapshot taken at the close | After 13 candles in a row carry OI (EMA9 + the 3-candle cross window + 1), about 65 minutes after start |
+
+- A candle with no OI never produces an S1 signal.
+- A gap in older OI never corrupts the average: the EMA runs only over the unbroken stretch of candles that have OI.
+
+**What to check in the log:**
+- The `warm-up:` line for each index says `OI from history API: yes` or `NO -> live snapshots`.
+- While S1 is waiting, CANDLE lines show `S1 OI missing in recent candles (k/13 with OI)`.
+
+#### 2. How many depth levels does your plan give?
+
+**Documented:**
+- The market feed's Full packet carries 5 levels of depth.
+- 20-level depth is a separate WebSocket (`wss://depth-api-feed.dhan.co/twentydepth`).
+- Both need Dhan's Data API subscription.
+
+**Not known:**
+- Whether your account has the 20-level feed.
+
+**What the code does:**
+- With `DEPTH_SOURCE = "auto"`, it opens the 20-level feed for the two futures.
+- If that feed fails 3 times without ever sending data (`DEPTH20_MAX_FAILURES`), the code stops trying. S3 then uses the 5-level depth from the Full packet.
+- Depth is sampled once a second. A sample whose 20-level data is more than 5 s old uses the 5-level book instead.
+- Imbalance = total bid quantity ÷ total ask quantity, averaged over the candle (`DEPTH_IMBALANCE_METHOD`).
+- It needs at least 60 samples per candle (`MIN_DEPTH_SAMPLES`), otherwise S3 gives no signal.
+
+**What to check in the log:**
+- Every CANDLE line shows which depth was used: `imb=1.234[20]`, `[5]` or `[20+5]`.
+- The HEALTH line every 5 minutes shows `depth20=on` or `off(5-level)`.
+
+#### 3. Are Super Orders available for index options, and is their stop on the exchange?
+
+**Documented:**
+- Super Orders (entry + target + stop-loss legs, with trailing) are offered for all segments, including NSE F&O.
+- The stop-loss leg is held in Dhan's order system. It goes to the exchange only when triggered: a pending SL leg has no exchange order ID.
+- So it is a broker-side stop, not one that rests at the exchange.
+- Stop-loss *market* (SL-M) orders are not available for index options, so a stop that rests at the exchange has to be a stop-limit order.
+
+**What the code does (default `STOP_MODE = "SL_LIMIT"`):**
+- Right after the entry fill, it places a SELL stop-loss-limit order (`STOP_LOSS`: trigger + limit).
+- That order rests in the exchange's stop-loss book. It keeps protecting the position even if the strategy, Dhan Cloud or your connection stops.
+- The limit price is 5% below the trigger (at least 2 ticks).
+- If the price gaps through the limit and the triggered stop has not filled within 3 s, the code cancels it and sells with LIMIT orders at the bid: up to 8 tries, 2 s apart.
+- If the stop cannot be placed at all, the position is closed straight away. A position is never left without a stop.
+
+**Optional `STOP_MODE = "SUPER_ORDER"`:**
+- Uses Dhan's Super Order instead.
+- Its target is set to +300%, so it never acts as a fixed target.
+- Trailing modifies the SL leg.
+- Both modes are covered by the tests.
+
+#### 4. How does the strategy get the access token on Dhan Cloud?
+
+**Documented:**
+- When a run starts, Dhan Cloud replaces `{{CLIENT_ID}}` and `{{ACCESS_TOKEN}}` in the code text.
+- Both are auto-synced, locked Global Variables.
+- `os.getenv` and file access are blocked.
+
+**What the code does:**
+- The CONFIG block contains only `CLIENT_ID = "{{CLIENT_ID}}"` and `ACCESS_TOKEN = "{{ACCESS_TOKEN}}"`.
+- No credential is written anywhere else, and the token is never logged: the start-up line shows only `set` or `MISSING`.
+- If the placeholders were not substituted, it logs `CLIENT_ID / ACCESS_TOKEN not available` and stops without trading.
+
+**If the token expires mid-run:**
+- The values are fixed for the whole run, so an expired token shows up as authentication errors: `DH-901`, or feed disconnect codes 807–810.
+- The strategy then halts new entries.
+- The exchange-side stop keeps protecting any open position.
+- Positions in the INTRADAY product are also subject to Dhan's own end-of-day auto square-off.
+
+### Other details handled defensively
+
+| Detail | How the code handles it |
+|---|---|
+| **Data API subscription** | The live feed, quotes and option chain need it. These feed disconnect codes are treated as fatal: no new entries for the rest of the run, but an open position is still managed over REST and protected by its exchange stop. <ul><li>806 ("Data APIs not subscribed")</li><li>807–810 (token or client ID errors)</li></ul> |
+| **Timestamps** | Two things are detected from the data itself and logged once: <ul><li>whether history candles use true UTC epochs or IST-shifted ones</li><li>whether the feed's last-trade time is IST-shifted</li></ul> |
+| **ATM option and its security ID** | The ATM strike is the live option-chain strike nearest to spot (no hardcoded strike step). The chain's security ID is cross-checked against the instrument master. If the chain gives no ID, the master is searched by underlying, expiry, strike and CE/PE. Any mismatch means no trade. |
+| **Expiry day** | Options use the nearest expiry from the expiry-list API. On that expiry day, the next one is used instead. The futures contract rolls to next month on its own expiry day (`FUT_ROLL_ON_EXPIRY_DAY`). |
+| **Lot size and tick size** | Both come from Dhan's instrument master (`api-scrip-master-detailed.csv`). Tick sizes in the master are in paise and are converted. At the time of writing: NIFTY 65, BANKNIFTY 30. |
+| **Funds field name** | Dhan's funds response spells it `availabelBalance`. Both spellings are read. |
+| **Dhan account kill switch** | `killSwitchStatus` counts as active for `ACTIVE`, `ACTIVATE` or `ACTIVATED`. |
+| **Rate limits** | Requests are paced below Dhan's published limits and retried with exponential backoff on rate-limit (`DH-904`, 805) and network errors. The WebSockets reconnect on their own. <ul><li>Orders: 8 per s (limit 10)</li><li>Data: 4 per s (limit 5)</li><li>Quotes: at most 1 per s</li><li>Option chain: 1 per 3.1 s</li></ul> |
+| **Global Variables are fixed for a run** | Values are substituted when the run starts, so `TRADING_ENABLED` cannot change mid-run. [Section 4](#4-global-variables-and-the-kill-switch) gives two kill switches that do work live. |
+| **Variables that do not exist** | Dhan may leave the literal `{{NAME}}` text in the code, or substitute an empty string. Both are treated as "unset". |
+| **File layout and entry point** | Dhan Cloud supports multi-file strategies. The code assumes all nine `.py` files sit next to `main.py`, and that Dhan runs `main.py` as a script. |
+| **Kronos weights** | Dhan Cloud has no file access. So the pinned weights (about 115 MB) are downloaded from Hugging Face into memory at each start and checked against SHA-256. |
+| **Kronos without torch** | Dhan installs packages from plain PyPI, where torch for Linux pulls in several GB of CUDA libraries. So on Dhan Cloud, Kronos runs through `kronos_numpy.py`, a NumPy re-implementation. The tests check that it produces exactly the same tokens as the official PyTorch model. |
+| **Holidays** | NSE's 2026 trading holidays are listed in CONFIG; add 2027's when NSE publishes them. Separately, if no futures ticks and no new candles arrive by 09:25, the day is treated as closed. |
+| **Charges** | Brokerage, STT, exchange charge, SEBI fee, stamp duty, IPFT and GST are estimated from the CONFIG rates. They feed the daily loss cap and the end-of-day report. Compare them with your contract notes. |
+
+---
+
+## 2. What is in the ZIP
+
+```
+nb_confluence_buyer_v1/
+├── main.py              entry point: CONFIG block, start-up, main loop, entries, position management, EOD
+├── data.py              instrument master, NSE calendar, history fetch/parse, candle stores, expiry and ATM pick
+├── feed.py              market-feed and 20-level-depth WebSockets (binary parser, auto-reconnect), order flow
+├── signals.py           S1 OI, S2 price vs EMA9, S3 order flow, EMA9 exit rule
+├── kronos_gate.py       S4: loads Kronos once, runs 10 paths, PASS/FAIL, 60 s timeout, error handling
+├── kronos_numpy.py      NumPy inference for Kronos-small + Kronos-Tokenizer-base (used on Dhan Cloud)
+├── orders.py            LIMIT entry, exchange stop, trailing modifies, exits, DRY_RUN simulation
+├── risk.py              loss cap, entry limits, cooldown, trailing rule, charge model
+├── broker.py            dhanhq wrapper: rate limits, retries, error classification, order/quote helpers
+├── dhan_cloud_dependencies.txt   the lines for Dhan Cloud's Dependencies tab
+├── requirements.txt     pinned packages for running on your own machine (CPU-only torch)
+├── requirements-dev.txt requirements.txt + pytest
+├── model/               vendored official Kronos PyTorch code (MIT licence), used locally when torch is installed
+├── tools/
+│   ├── download_weights.py   downloads the pinned weights into ./weights
+│   ├── run_local.py          runs the strategy on your own machine
+│   └── weights_local.py      local-only reader: ./weights first, Hugging Face second
+├── tests/               pytest suite with an offline fake of the Dhan API (85 tests)
+└── README.md
+```
+
+> [!IMPORTANT]
+> Upload to Dhan Cloud **only the nine `.py` files in the top folder**.
+>
+> `model/`, `tools/` and `tests/` are for running and testing on your own machine:
+> - `model/` needs torch.
+> - `tools/` and `tests/` read local files, which Dhan's code scanner would block.
+
+---
+
+## 3. Set it up on Dhan Cloud
+
+1. **Create the strategy.** Dhan Cloud → new strategy → **Blank**. Name it, for example `NB Confluence Buyer v1`.
+2. **Upload the code.** In the **Explorer**, upload these nine files:
+   - `main.py`, `data.py`, `feed.py`, `signals.py`, `kronos_gate.py`, `kronos_numpy.py`, `orders.py`, `risk.py`, `broker.py`
+   - Let `main.py` replace the default one.
+   - **Upload the files; don't paste them.** Pasting long files into the browser editor can break Python's indentation.
+3. **Dependencies tab.** Paste the six lines of `dhan_cloud_dependencies.txt`:
+   ```
+   dhanhq==2.3.0
+   pandas==2.3.3
+   numpy==2.3.5
+   requests==2.34.2
+   websockets==15.0.1
+   pyOpenSSL==26.5.1
+   ```
+   Dhan requires pinned versions. No torch is needed.
+4. **Global Variables.**
+   - Create `TRADING_ENABLED` = `true`.
+   - For the first day, also create `DRY_RUN` = `true`.
+   - See [section 4](#4-global-variables-and-the-kill-switch).
+5. **Schedule.** Monday to Friday, start 09:15, stop 15:30 IST. See [section 5](#5-schedule).
+6. **Deploy.** Dhan's code scanner runs first.
+   - The only `{{...}}` text in the code is the five Variable placeholders.
+   - The uploaded files never touch files, the shell or environment variables.
+   - If the scanner flags something unexpected, re-save and deploy once more. Dhan notes that its AI scanner can vary between runs.
+7. **Read Terminal / Runs & Logs.** A healthy start looks like this:
+   ```
+   NB Confluence Buyer v1 | 2026-12-07 | mode=DRY_RUN (no orders) | stop=SL_LIMIT | engine=auto
+   Variables: TRADING_ENABLED=true KILL_SWITCH_URL=unset DRY_RUN_VAR=true CLIENT_ID=set ACCESS_TOKEN=set
+   Limits: loss cap Rs 2000, max 2 entries/day, 1 open, entries 09:30-14:30, square-off 15:15
+   Funds: available=...
+   NIFTY: index id=13 | future NIFTY-Dec2026-FUT id=58875 lot=65 tick=0.10 expiry=2026-12-29
+   BANKNIFTY: index id=25 | future BANKNIFTY-Dec2026-FUT id=58872 lot=30 tick=0.20 expiry=2026-12-29
+   torch/vendored model not importable (...); using the NumPy engine
+   Kronos ready: engine=numpy tokenizer=[huggingface NeoQuasar/Kronos-Tokenizer-base@0e011738] model=[huggingface NeoQuasar/Kronos-small@901c26c1] in ...s
+   NIFTY warm-up: futures 450 candles (OI from history API: yes), index 450 candles, last ...
+   NIFTY option expiry: 2026-12-08
+   ```
+   After that you get:
+   - 2 CANDLE lines (one per index) every 5 minutes
+   - a HEALTH line every 5 minutes
+   - every order request and response
+   - an EOD SUMMARY at 15:20
+8. **Go live.** After a clean paper session, set `DRY_RUN` to `false` (or delete the variable) and restart.
+
+---
+
+## 4. Global Variables and the kill switch
+
+| Variable | Needed? | Value | Effect |
+|---|---|---|---|
+| `CLIENT_ID`, `ACCESS_TOKEN` | automatic | — | Synced by Dhan Cloud. Nothing to do. |
+| `TRADING_ENABLED` | **yes** | `true` / `false` | `false`: no new entries, and an open position is exited. An unset variable counts as `true`, so create it explicitly. |
+| `DRY_RUN` | optional | `true` / `false` | `true` overrides `DRY_RUN = False` in CONFIG. The strategy logs simulated fills and calls no order endpoint. |
+| `KILL_SWITCH_URL` | optional | an `https://` URL | A live kill switch, read 15 s before every candle close. |
+
+Values are case-insensitive:
+- **On:** `true`, `1`, `yes`, `on`, `enable`, `enabled`, `y`
+- **Off:** `false`, `0`, `no`, `off`, `disable`, `disabled`, `stop`, `n`
+
+> [!IMPORTANT]
+> Dhan Cloud substitutes variables only when a run starts. Changing `TRADING_ENABLED` during a run has **no effect until the strategy restarts**.
+
+The strategy checks three kill switches before every candle. If any one is off, it takes no new entries and exits the open position.
+
+1. **`TRADING_ENABLED=false`, then restart the strategy.**
+   - On start it rebuilds today's state from your Dhan orders and positions.
+   - It exits any open position it opened, and takes no new entries.
+2. **Dhan's account kill switch** (Dhan web or app).
+   - Its status is read before every candle when `CHECK_DHAN_KILL_SWITCH = True`.
+   - Dhan asks you to close positions and cancel pending orders before you activate it.
+3. **`KILL_SWITCH_URL`**: any URL whose content you can change without touching the strategy. Examples: a one-cell Google Sheet published to the web as CSV, a JSON bin, or your own endpoint.
+   - Accepted content: plain text `true` or `false` (first line), JSON `{"trading_enabled": false}`, or JSON `false`.
+   - If the URL cannot be reached or its content is not recognised, the last known state is kept and a warning is logged.
+   - Some hosts cache content for minutes, so allow for that delay.
+
+---
+
+## 5. Schedule
+
+In the strategy's schedule settings, set **Monday to Friday, start 09:15, stop 15:30 IST**.
+
+**Start-up:**
+- Downloading the instrument master and the Kronos weights and warming up from history takes roughly 10–60 s.
+- Entries are only allowed from the candle that closes at 09:30, so starting at 09:15 leaves plenty of margin. Starting a few minutes earlier is fine too: the strategy waits for the market.
+- The first candle seen after start-up is partial, so its order flow is ignored.
+
+**Holidays and weekends:**
+- The process logs `Market closed today` and exits without trading.
+
+**End of day:**
+
+| Time (IST) | What happens |
+|---|---|
+| 15:15 | Any open position is squared off |
+| 15:20 | The EOD summary is printed and the process exits (once flat) |
+| 15:30 | The scheduler's stop is a backstop |
+
+**Mid-day restarts are safe.** State is rebuilt from today's orders (every order is tagged with a correlation ID starting `NBCB1-`) and from your positions:
+- entries already used today
+- realised P&L and charges
+- the last exit time, for the cooldown
+- the open position, if any:
+  - if its stop order is still live, the strategy adopts it
+  - if no stop order is found, a new stop is placed immediately
+
+---
+
+## 6. How the strategy works
+
+### Data, per index
+
+- **Index spot (IDX_I):** 5-minute OHLC.
+- **Current-month future (NSE_FNO):** 5-minute OHLCV plus OI.
+- **Warm-up:**
+  - The history API covers at least the 400 futures candles Kronos needs (`HISTORY_DAYS = 12` calendar days, extended to 30 if short) and enough index candles for EMA9.
+- **Live feed:**
+  - The market-feed WebSocket streams:
+    - futures Full packets: last price and quantity, volume, ATP (the exchange's session VWAP), OI, 5-level depth
+    - index ticker packets
+  - The 20-level depth WebSocket runs alongside when your plan allows it.
+- **Candle building:**
+  - Candles are built from ticks.
+  - About 40 s after each close they are reconciled with the official history candles.
+- **Evaluation:**
+  - Only closed candles are evaluated, 1.5 s after each 5-minute boundary, well inside the 5 s you asked for.
+
+### Entry: all four signals must agree on the same closed candle
+
+| Signal | Bullish (buy CE) | Bearish (buy PE) | Otherwise |
+|---|---|---|---|
+| **S1: futures OI** | OI crossed above EMA9(OI) on this candle or one of the 2 before, is still above it, rose on this candle, and the futures close rose (**long buildup**) | Same OI conditions with the futures close falling (**short buildup**) | OI below its EMA, no fresh cross, or OI not rising → no trade |
+| **S2: index vs EMA9** | Index close crossed above EMA9 within the last 3 candles and is still above | Crossed below within the last 3 candles and is still below | No trade if price crossed EMA9 more than 2 times in the last 6 candles (whipsaw filter) |
+| **S3: futures order flow** | All three agree bullish: delta ≥ +10% of candle volume, depth imbalance ≥ 1.2, and futures close above VWAP | All three agree bearish: delta ≤ −10% of volume, imbalance ≤ 0.83, and close below VWAP | Any disagreement → no trade |
+| **S4: Kronos** | At least 7 of 10 paths end up, and the median move is ≥ +0.10% | At least 7 of 10 paths end down, and the median move is ≤ −0.10% | Otherwise → no trade |
+
+How S3 is measured:
+- **Delta** = buy-initiated minus sell-initiated futures volume, classified by the quote rule:
+  - trade at or above the ask = buy
+  - trade at or below the bid = sell
+  - otherwise the tick rule decides
+- **Depth imbalance** = bid quantity ÷ ask quantity, averaged over the candle.
+- S3 gives no signal for a partial candle, a feed gap over 20 s, or fewer than 60 depth samples.
+
+How S4 (Kronos) works:
+- **Models:** Kronos-small with Kronos-Tokenizer-base, pinned to fixed Hugging Face revisions and loaded once.
+- **Input:** the last 400 futures candles (open, high, low, close, volume).
+- **Forecast window:** the next 3 market-hour candles (`y_timestamp`).
+- **Sampling:** 10 paths through `predict_batch` with the input repeated 10 times; `sample_count=1`, `T=1.0`, `top_p=0.9`.
+- **Each path's vote:** its close on the 3rd predicted candle compared with the last actual close.
+
+**When S4 cannot give a verdict:**
+- Inference over 60 s → no trade on that candle.
+- A load failure or inference error → no new trades for the rest of the run, but open positions are still managed. Both are logged as CRITICAL.
+
+**Speed:**
+- Kronos only runs when S1–S3 already agree and no limit blocks the entry, so it rarely runs at all.
+- On one CPU, 10 paths take about 0.3–0.4 s.
+
+### Choosing between NIFTY and BANKNIFTY, and entry limits
+
+- If both indices pass, the one with the higher Kronos agreement wins. A tie goes to NIFTY.
+- Entries are allowed only on candles closing between 09:30 and 14:30 IST.
+- At most 1 open position and 2 entries per day.
+- After any exit, the strategy waits one full candle before a new entry.
+- No entry while the daily loss cap has been hit, a kill switch is off, or Kronos is unavailable.
+
+### Before the order
+
+1. **Pick the option.**
+   - Fetch the option chain for the chosen expiry.
+   - Take the strike nearest to spot.
+   - Match it in the instrument master.
+2. **Check price and liquidity.**
+   - Get a fresh REST quote for that option.
+   - The bid-ask spread must be ≤ 1% of LTP.
+3. **Plan the stop:** SL distance = min(25% of premium, remaining loss budget ÷ quantity).
+   - The remaining budget is ₹2,000 plus today's realised net P&L (after charges), minus this trade's estimated round-trip charges. A losing morning shrinks it; a winning one widens it.
+   - If that distance is under 10% of the premium, the trade is **skipped**.
+4. **Check funds and positions.**
+   - Available funds must cover ask × quantity + 5% + charges.
+   - There must be no existing position in that option.
+
+### Orders
+
+1. **Entry.** BUY LIMIT at the best ask.
+   - If it is not filled within 10 s, it is cancelled with no chasing.
+   - A partial fill is kept and protected.
+2. **Stop.** Immediately after the fill, a SELL stop-loss-limit order goes to the exchange.
+   - Its trigger is recomputed from the actual fill price.
+3. **Trailing.** The stop only ever moves up.
+
+   | Option premium vs entry | Stop |
+   |---|---|
+   | +20% | Moves to the entry price (breakeven) |
+   | Above +30% | Trails 15% below the highest price since entry |
+
+   The stop order is modified only when it would rise by at least 1% of the entry premium.
+
+**Other exits:**
+
+| Exit | Trigger | How it exits |
+|---|---|---|
+| **EMA exit** | Index close crosses back over EMA9 against the position (below EMA9 for a CE, above for a PE) | Converts the stop into a marketable LIMIT order, chasing the bid if needed |
+| **Square-off** | 15:15 IST | Same as above |
+| **Daily loss cap** | Realised P&L + open MTM − estimated charges reaches −₹2,000 | Exits, and stops new entries for the day |
+| **Kill switch** | Any kill switch is off | Exits; no new entries |
+
+There is no fixed profit target. A SELL is only sent after a positions check shows a long quantity, so the strategy can never go short.
+
+---
+
+## 7. Configuration
+
+All settings are flat assignments in the CONFIG block at the top of `main.py`, so they are easy to edit in Dhan's editor. The most important ones:
+
+| Group | Setting | Default | Meaning |
+|---|---|---|---|
+| Run | `DRY_RUN` | `False` | `True` logs simulated fills; no orders |
+| | `TAG_PREFIX` | `"NBCB1"` | Correlation-ID prefix, used to find this strategy's own orders after a restart |
+| Instruments | `UNDERLYINGS` | NIFTY, BANKNIFTY | Index names in Dhan's instrument master |
+| | `TIE_BREAK_ORDER` | NIFTY first | Winner when Kronos agreement is equal |
+| | `LOTS` | `1` | Lots per trade |
+| Timing (IST) | `ENTRY_START` / `ENTRY_END` | `09:30` / `14:30` | Entry window (candle close times) |
+| | `SQUARE_OFF_TIME` | `15:15` | Forced exit |
+| | `EVAL_DELAY_SECONDS` | `1.5` | Delay after the candle boundary before evaluating |
+| | `NSE_HOLIDAYS` | 2026 list | Days with no trading |
+| S1 / S2 | `OI_EMA_PERIOD`, `PRICE_EMA_PERIOD` | `9` | EMA lengths |
+| | `OI_CROSS_LOOKBACK`, `PRICE_CROSS_LOOKBACK` | `3` | A cross must be this recent |
+| | `WHIPSAW_WINDOW` / `WHIPSAW_MAX_CROSSES` | `6` / `2` | Whipsaw filter |
+| S3 | `DELTA_MIN_FRACTION` | `0.10` | Minimum \|delta\| ÷ volume |
+| | `IMBALANCE_BULL` / `IMBALANCE_BEAR` | `1.2` / `0.83` | Depth thresholds |
+| | `DEPTH_SOURCE` | `"auto"` | `auto` (20-level if streaming, else 5-level), or force `20`, `5`, or `totals` |
+| S4 | `KRONOS_ENGINE` | `"auto"` | torch if installed, else NumPy |
+| | `KRONOS_LOOKBACK` / `KRONOS_PRED_LEN` / `KRONOS_PATHS` | `400` / `3` / `10` | Input candles, forecast candles, paths |
+| | `KRONOS_T` / `KRONOS_TOP_P` | `1.0` / `0.9` | Sampling |
+| | `KRONOS_MIN_AGREE` / `KRONOS_MIN_MEDIAN_MOVE_PCT` | `7` / `0.10` | Pass rule |
+| | `KRONOS_TIMEOUT_SECONDS` | `60` | Slower → no trade this candle |
+| | `KRONOS_*_REVISION`, `KRONOS_*_SHA256` | pinned | Exact weights the strategy accepts |
+| Risk | `MAX_OPEN_POSITIONS` / `MAX_ENTRIES_PER_DAY` | `1` / `2` | |
+| | `COOLDOWN_CANDLES_AFTER_EXIT` | `1` | Full candles to wait after an exit |
+| | `DAILY_LOSS_CAP` | `2000.0` | ₹; realised + open MTM + charges |
+| | `MAX_SPREAD_PCT` | `1.0` | Option spread limit, % of LTP |
+| Orders | `ENTRY_FILL_TIMEOUT_SECONDS` | `10` | Cancel an unfilled entry after this |
+| | `STOP_MODE` | `"SL_LIMIT"` | Or `"SUPER_ORDER"` |
+| | `SL_PCT` / `SL_MIN_PCT` | `25` / `10` | Initial stop distance and minimum |
+| | `BREAKEVEN_TRIGGER_PCT` | `20` | Move the stop to entry at +20% |
+| | `TRAIL_START_PCT` / `TRAIL_GAP_PCT` / `TRAIL_STEP_PCT` | `30` / `15` / `1` | Trailing |
+| | `SL_LIMIT_BUFFER_PCT` | `5` | Stop-limit price below the trigger |
+| Charges | `BROKERAGE_PER_ORDER`, `STT_SELL_PCT`, ... | Dhan / NSE rates | Estimates for the loss cap and reports |
+| API | `ORDER_RATE_PER_SEC`, `DATA_RATE_PER_SEC`, ... | below Dhan's limits | Request pacing |
+| | `CHECK_DHAN_KILL_SWITCH` | `True` | Respect Dhan's account kill switch |
+| | `USE_BROKER_PNL_EXIT_BACKSTOP` | `False` | Optional Dhan account-wide P&L exit at −`DAILY_LOSS_CAP`. Off by default because it acts on *all* positions in the account |
+
+Overrides are checked against these keys, so a misspelt `--set KEY=...` in the local tools fails at once instead of being ignored.
+
+---
+
+## 8. Logs
+
+Logs go to stdout, which is Dhan's Terminal and Runs & Logs. Timestamps are in IST.
+
+These lines come from the offline test session:
+
+```
+ENTRY NIFTY CE NIFTY-Dec2026-26000-CE strike=26000.0 spot=26007.00 ltp=100.00 bid=99.95 ask=100.00 spread=0.05% qty=65 plan:SL 75.00 (25%, dist 25.00 = 25.0%)
+ORDER REQUEST ENTRY tag=NBCB1-E1-100501-1 sym=NIFTY-Dec2026-26000-CE sid=42762 side=BUY type=LIMIT qty=65 price=100.0 product=INTRADAY dry_run=False
+ORDER RESPONSE ENTRY ok=True data={'orderId': '1001', 'orderStatus': 'TRADED'} err=
+ENTRY RESULT order=1001 status=TRADED filled=65 avg=100.00
+ORDER REQUEST STOP tag=NBCB1-S1-100501-2 sym=NIFTY-Dec2026-26000-CE side=SELL type=STOP_LOSS qty=65 trigger=75.0 price=71.25 dry_run=False
+STOP LIVE order=1002 status=PENDING trigger=75.00 limit=71.25
+POSITION OPEN #1 NIFTY NIFTY-Dec2026-26000-CE qty=65 entry=100.00 SL=75.00 (limit 71.25) SL 75.00 (25%, dist 25.00 = 25.0%)
+CANDLE 10:05 NIFTY     | OI=10050000 OI_EMA=10001616 S1=+1(long buildup) | close=26013.00 EMA9=25993.88 S2=+1(close crossed above EMA9 0 bar(s) ago) | delta=96850 vol=193050 imb=1.500[5] VWAP=26094.78 fut=26113.15 S3=+1(delta, depth and VWAP agree) | KRONOS votes=8/10 median=0.200% (0.3s) | DECISION=ENTER CE | skip=-
+CANDLE 10:05 BANKNIFTY | OI=9960000 OI_EMA=9983616 S1=+0(OI below EMA9) | close=58929.20 EMA9=58966.05 S2=+0(below EMA9, no fresh cross) | delta=650 vol=193050 imb=1.500[5] VWAP=59100.00 fut=59029.18 S3=+0(order flow mixed (delta +0, depth +1, vwap -1)) | KRONOS votes=- median=-% (-s) | DECISION=NO TRADE | skip=S1-S3 not aligned
+SL 75.00 -> 100.00 (breakeven at +20%) ltp=121.00 high=121.00
+SL 100.00 -> 119.00 (trail 15% below high 140.00) ltp=140.00 high=140.00
+STOP FILLED order=1002 avg=117.95
+TRADE CLOSED #1 NIFTY NIFTY-Dec2026-26000-CE qty=65 entry=100.00 exit=117.95 gross=+1166.75 charges=64.85 net=+1101.90 | day net=+1101.90 | stop-loss hit
+==============================================================================
+EOD SUMMARY 2026-12-07 (LIVE)
+Trade #1 NIFTY CE NIFTY-Dec2026-26000-CE qty=65 in 10:05:01 @ 100.00 out 10:05:11 @ 117.95 | gross +1166.75 charges 64.85 net +1101.90 | stop-loss hit
+Entries 1 | realised gross +1166.75 | est. charges 64.85 | net +1101.90 | halted: no
+Signals NIFTY     candles=1 S1 +1/-0 S2 +1/-0 S3 +1/-0 aligned=1 kronos run=1 pass=1 entries=1
+Signals BANKNIFTY candles=1 S1 +0/-0 S2 +0/-0 S3 +0/-0 aligned=0 kronos run=0 pass=0 entries=0
+```
+
+**CANDLE line** (one per index, every candle):
+- OI and its EMA9
+- the index close and its EMA9
+- delta and volume
+- the depth imbalance and which depth was used
+- VWAP and the futures close
+- the Kronos votes, median move and time taken
+- the decision, and the reason for any skip
+
+**Signals line** (at the end of the day): how often each signal fired in each direction.
+
+**Severity:**
+- `WARNING` and `CRITICAL` lines (kill switch, loss cap, Kronos failure, feed failure) are worth alerting on.
+- In DRY_RUN, simulated fills are marked `[DRY_RUN]`.
+
+---
+
+## 9. Run and test it on your own machine
+
+Not needed for Dhan Cloud. Use these commands for a local paper run, or to check changes.
+
+**Set up:**
+
+```bash
+cd nb_confluence_buyer_v1
+python3.11 -m venv .venv && . .venv/bin/activate
+pip install -r requirements-dev.txt          # CPU-only torch comes from download.pytorch.org
+python tools/download_weights.py             # pinned Kronos weights into ./weights (SHA-256 checked)
+```
+
+**Run the tests** (offline, about 20 s):
+
+```bash
+python -m pytest -q tests
+```
+
+**Run the strategy:**
+
+```bash
+export DHAN_CLIENT_ID=...                    # your credentials stay in the environment, never in the code
+export DHAN_ACCESS_TOKEN=...
+python tools/run_local.py --dry-run          # real market data, simulated fills
+python tools/run_local.py --dry-run --set DAILY_LOSS_CAP=1500 --set KRONOS_ENGINE='"numpy"'
+```
+
+**Notes:**
+- `tools/run_local.py` loads weights from `./weights` first and falls back to Hugging Face.
+- It uses torch when torch is installed (`KRONOS_ENGINE = "auto"`).
+- Order APIs called from your own computer need your static IP whitelisted with Dhan. Dhan Cloud does not.
+
+**What the tests cover:**
+- S1–S3 and the EMA exit, including:
+  - the whipsaw filter
+  - history without OI
+- Risk:
+  - loss cap and cooldown
+  - stop sizing
+  - breakeven and trailing
+  - charges
+- Feed:
+  - binary packet parsing (ticker, Full, OI, disconnect, 20-level depth)
+  - candle building
+  - quote/tick-rule delta
+  - depth fallback
+- Data:
+  - instrument-master parsing against real master rows
+  - expiry and ATM selection
+  - history timestamp detection
+- Kronos:
+  - the NumPy engine against the official PyTorch model, token for token
+- Full sessions against a fake Dhan API:
+  - entry, stop, breakeven, trailing and stop fills
+  - stop-limit chase, EMA exit, 15:15 square-off and loss cap
+  - kill switches, tie-break and bearish puts
+  - DRY_RUN making no order calls, spread and position checks
+  - restart adoption
+  - Super Order mode
+  - start-up on a holiday and with missing credentials
+
+---
+
+## 10. Assumptions and known limits
+
+### How I read the signal rules
+
+- **"OI up + close up" in S1:** OI rose on this candle, and the futures close rose versus the previous candle.
+- **"Crossed within the last 3 candles":** the cross happened on this candle or one of the 2 before it.
+- **"Crossed EMA9 more than 2 times in the last 6 candles"** counts crossings in either direction. A close that only touches the EMA keeps its previous side.
+- **VWAP is the exchange's ATP** for the futures contract, taken from the feed. If no ATP is available, a session VWAP built from today's candles is used.
+- **Daily loss cap:** realised P&L + open mark-to-market − estimated charges (both legs) ≤ −₹2,000. Breaching it exits the position and stops entries for the day. The initial stop is sized so that a stop-out stays inside the remaining budget.
+
+### Things that can go wrong
+
+- **A stop-limit order can be skipped by a fast gap.** The 3-second chase limits the damage but cannot remove it.
+- **Kronos is not validated on Indian index futures.** It is a research model trained on many markets, and its forecasts here are unproven. It acts here only as a final filter. Treat a FAIL as "not confirmed", not as a forecast.
+- **The strategy assumes it is the only thing trading these options in the account.**
+  - A restart adopts only positions opened by its own tagged orders today.
+  - A manual trade in the same option blocks a new entry in it.
+- **Charges are estimates.**
+- **Lot sizes and NSE holidays change over time.** Lot sizes are read from the master every day. The holiday list needs a yearly update.
+- **Dhan Cloud's AI code scanner can be inconsistent.** Re-save and deploy again before changing code.
+- **The strategy keeps nothing on disk** (Dhan Cloud doesn't allow it). After a restart, today's state comes back from Dhan's order book and positions; earlier days are not needed.
+
+---
+
+## 11. Sources
+
+**Dhan Cloud documentation (docs.dhanhq.co/cloud):**
+- [Writing strategies](https://docs.dhanhq.co/cloud/writing-strategies/) (multi-file strategies, `{{CLIENT_ID}}` / `{{ACCESS_TOKEN}}`)
+- [Variables](https://docs.dhanhq.co/cloud/core-concepts/variables)
+- [Dependencies](https://docs.dhanhq.co/cloud/core-concepts/dependencies)
+- [Execution environment](https://docs.dhanhq.co/cloud/core-concepts/execution-environment)
+- [Code scanner](https://docs.dhanhq.co/cloud/security/code-scanner)
+
+**DhanHQ v2 API documentation (docs.dhanhq.co/docs/v2):**
+- orders, Super Order, historical data, market quote, option chain
+- live market feed, 20-level depth
+- funds, positions, kill switch
+
+**Code and models:**
+- DhanHQ Python SDK: https://github.com/dhan-oss/DhanHQ-py (`dhanhq==2.3.0`)
+- Kronos: https://github.com/shiyu-coder/Kronos (MIT). The vendored `model/` comes from commit `67b630e6`.
+- Weights:
+  - https://huggingface.co/NeoQuasar/Kronos-small
+  - https://huggingface.co/NeoQuasar/Kronos-Tokenizer-base
+- CPU-only PyTorch wheels: https://download.pytorch.org/whl/cpu

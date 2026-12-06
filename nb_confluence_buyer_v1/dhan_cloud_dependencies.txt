@@ -1,0 +1,6 @@
+dhanhq==2.3.0
+pandas==2.3.3
+numpy==2.3.5
+requests==2.34.2
+websockets==15.0.1
+pyOpenSSL==26.5.1

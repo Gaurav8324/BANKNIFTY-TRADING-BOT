@@ -1,0 +1,1109 @@
+# =============================================================================
+# NB Confluence Buyer v1  -  Dhan Cloud strategy (Python 3.11, DhanHQ v2, dhanhq SDK)
+#
+# Buys 1 lot of the ATM CE (bullish) or ATM PE (bearish) on NIFTY / BANKNIFTY when
+# four signals agree on the same closed 5-minute candle:
+#   S1 futures OI buildup  S2 index close vs EMA9  S3 futures order flow  S4 Kronos AI
+# Never sells options short. See README.md for setup, schedule and assumptions.
+# =============================================================================
+
+# ============================== CONFIG (edit here) ===========================
+# Flat assignments only (safe to edit in the Dhan Cloud browser editor).
+
+# --- run mode -----------------------------------------------------------------
+DRY_RUN = False                    # True: log simulated fills, never send orders
+TAG_PREFIX = "NBCB1"               # correlationId prefix of every order we place
+
+# --- instruments ----------------------------------------------------------------
+UNDERLYINGS = ["NIFTY", "BANKNIFTY"]   # SYMBOL_NAME in Dhan's instrument master
+TIE_BREAK_ORDER = ["NIFTY", "BANKNIFTY"]  # equal Kronos agreement -> first wins
+LOTS = 1
+FUT_ROLL_ON_EXPIRY_DAY = True      # on the monthly expiry day use next month's future
+INSTRUMENT_MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master-detailed.csv"
+
+# --- session & timing (IST) -----------------------------------------------------
+SESSION_START = "09:15"
+SESSION_END = "15:30"
+ENTRY_START = "09:30"              # new entries allowed from (candle close time)
+ENTRY_END = "14:30"                # ... until (inclusive)
+SQUARE_OFF_TIME = "15:15"
+EOD_SUMMARY_TIME = "15:20"         # print the EOD report, then stop if flat
+EVAL_DELAY_SECONDS = 1.5           # evaluate this long after each 5-min boundary (< 5 s)
+RECONCILE_DELAY_SECONDS = 40       # refresh candles from the history API after each close
+HISTORY_DAYS = 12                  # calendar days of warm-up history (>= 400 candles needed)
+HISTORY_DAYS_MAX = 30
+NO_DATA_CLOSED_AFTER = "09:25"     # no futures ticks and no candles by then -> market closed
+NSE_HOLIDAYS = [
+    "2026-01-15", "2026-01-26", "2026-03-03", "2026-03-26", "2026-03-31", "2026-04-03",
+    "2026-04-14", "2026-05-01", "2026-05-28", "2026-06-26", "2026-09-14", "2026-10-02",
+    "2026-10-20", "2026-11-10", "2026-11-24", "2026-12-25",
+]                                  # verify against NSE's circular; add 2027 when published
+
+# --- S1: futures open interest ----------------------------------------------------
+OI_EMA_PERIOD = 9
+OI_CROSS_LOOKBACK = 3
+
+# --- S2: index price ---------------------------------------------------------------
+PRICE_EMA_PERIOD = 9
+PRICE_CROSS_LOOKBACK = 3
+WHIPSAW_WINDOW = 6
+WHIPSAW_MAX_CROSSES = 2
+
+# --- S3: futures order flow -----------------------------------------------------------
+DELTA_MIN_FRACTION = 0.10          # |delta| >= 10% of candle volume
+IMBALANCE_BULL = 1.2               # bid/ask depth ratio >= 1.2 bullish
+IMBALANCE_BEAR = 0.83              # <= 0.83 bearish
+DEPTH_SOURCE = "auto"              # auto (20-level if streaming, else 5-level) | 20 | 5 | totals
+DEPTH_IMBALANCE_METHOD = "ratio_of_means"   # or "mean_of_ratios"
+DEPTH_SAMPLE_SECONDS = 1.0
+MIN_DEPTH_SAMPLES = 60             # of ~300 per candle
+MAX_FEED_GAP_SECONDS = 20          # order flow invalid if the futures feed was silent longer
+USE_20_LEVEL_DEPTH = True
+DEPTH20_MAX_FAILURES = 3
+
+# --- S4: Kronos ----------------------------------------------------------------------
+KRONOS_ENGINE = "auto"             # auto (torch if installed, else numpy) | torch | numpy
+KRONOS_WEIGHTS_DIR = "weights"     # ./weights first (local runs), Hugging Face second
+KRONOS_MODEL_REPO = "NeoQuasar/Kronos-small"
+KRONOS_MODEL_REVISION = "901c26c1332695a2a8f243eb2f37243a37bea320"
+KRONOS_MODEL_SHA256 = "b082dfcbd8e8c142a725c8bbb99781802f38fec81210e13479effb32b3c3e020"
+KRONOS_TOKENIZER_REPO = "NeoQuasar/Kronos-Tokenizer-base"
+KRONOS_TOKENIZER_REVISION = "0e0117387f39004a9016484a186a908917e22426"
+KRONOS_TOKENIZER_SHA256 = "59d85f6af76a2c3b8240ea06cb21db4213b4eeca053f246b23e29cf832fc6bee"
+KRONOS_LOOKBACK = 400
+KRONOS_PRED_LEN = 3
+KRONOS_PATHS = 10
+KRONOS_SAMPLE_COUNT = 1
+KRONOS_T = 1.0
+KRONOS_TOP_P = 0.9
+KRONOS_TOP_K = 0
+KRONOS_MAX_CONTEXT = 512
+KRONOS_CLIP = 5
+KRONOS_MIN_AGREE = 7               # of KRONOS_PATHS
+KRONOS_MIN_MEDIAN_MOVE_PCT = 0.10
+KRONOS_TIMEOUT_SECONDS = 60
+KRONOS_ERROR_DISABLES_DAY = True
+KRONOS_TORCH_THREADS = 1
+KRONOS_SEED = None
+
+# --- risk ------------------------------------------------------------------------------
+MAX_OPEN_POSITIONS = 1
+MAX_ENTRIES_PER_DAY = 2
+COOLDOWN_CANDLES_AFTER_EXIT = 1
+DAILY_LOSS_CAP = 2000.0            # Rs: realised + open MTM + estimated charges
+MAX_SPREAD_PCT = 1.0               # option (ask-bid) <= 1% of LTP
+FUNDS_BUFFER_PCT = 5.0
+
+# --- orders & stops ----------------------------------------------------------------------
+ENTRY_FILL_TIMEOUT_SECONDS = 10
+STOP_MODE = "SL_LIMIT"             # SL_LIMIT (exchange stop-limit order) | SUPER_ORDER
+SL_PCT = 25.0                      # initial SL = min(25% of premium, budget/qty)
+SL_MIN_PCT = 10.0                  # skip if that SL is tighter than 10% of premium
+BREAKEVEN_TRIGGER_PCT = 20.0
+TRAIL_START_PCT = 30.0
+TRAIL_GAP_PCT = 15.0
+TRAIL_STEP_PCT = 1.0               # modify only when SL rises >= 1% of entry premium
+SL_LIMIT_BUFFER_PCT = 5.0          # stop-limit price this far below the trigger
+SL_LIMIT_BUFFER_MIN_TICKS = 2
+MIN_MODIFY_INTERVAL_SECONDS = 2.0
+STOP_POLL_SECONDS = 2.0
+POSITION_RECONCILE_SECONDS = 30
+STOP_TRIGGER_GRACE_SECONDS = 3.0  # triggered stop-limit not filled after this -> chase the bid
+EXIT_CHASE_SECONDS = 2.0
+EXIT_MAX_ATTEMPTS = 8
+SUPER_ORDER_TARGET_PCT = 300.0     # far target (no fixed target is wanted)
+
+# --- charges (estimates; Rs and %) ----------------------------------------------------------
+BROKERAGE_PER_ORDER = 20.0
+STT_SELL_PCT = 0.15                # options, on sell premium
+TXN_PCT = 0.03503                  # NSE options transaction charge
+SEBI_PCT = 0.0001
+STAMP_BUY_PCT = 0.003
+IPFT_PCT = 0.0005
+GST_PCT = 18.0
+
+# --- API & infrastructure ---------------------------------------------------------------------
+HTTP_TIMEOUT_SECONDS = 8
+ORDER_RATE_PER_SEC = 8             # Dhan: 10/s
+DATA_RATE_PER_SEC = 4              # Dhan: 5/s
+NON_TRADING_RATE_PER_SEC = 15      # Dhan: 20/s
+QUOTE_MIN_INTERVAL_SECONDS = 1.05  # Dhan: 1/s
+OPTION_CHAIN_MIN_INTERVAL_SECONDS = 3.1   # Dhan: 1 per 3 s
+WS_STALE_SECONDS = 20
+LOOP_SLEEP_SECONDS = 0.25
+CHECK_DHAN_KILL_SWITCH = True      # also respect the account kill switch in Dhan's web/app
+KILL_SWITCH_REFRESH_LEAD_SECONDS = 15   # kill switches are refreshed this long before each candle close
+USE_BROKER_PNL_EXIT_BACKSTOP = False   # account-wide Dhan P&L exit at -DAILY_LOSS_CAP (off: affects all trades)
+
+# --- Dhan Cloud variables (substituted when the run starts; never hardcode secrets) -------
+CLIENT_ID = "{{CLIENT_ID}}"
+ACCESS_TOKEN = "{{ACCESS_TOKEN}}"
+TRADING_ENABLED_VAR = "{{TRADING_ENABLED}}"     # Global Variable: "true" / "false"
+KILL_SWITCH_URL_VAR = "{{KILL_SWITCH_URL}}"     # optional live kill switch (see README)
+DRY_RUN_VAR = "{{DRY_RUN}}"                     # optional: "true" overrides DRY_RUN above
+# ============================ END OF CONFIG ==================================
+_CONFIG_KEYS = [k for k in list(globals()) if k.isupper()]
+
+import json
+import logging
+import math
+import signal
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+import numpy as np
+import requests
+
+import data as D
+import signals as S
+from broker import Broker
+from feed import LiveState, MarketFeed, Depth20Feed, REQ_FULL, REQ_TICKER
+from kronos_gate import KronosGate, GateResult
+from orders import OrderManager, Position
+from risk import ChargeModel, DayRisk, TradeRecord, trailing_stop
+
+log = logging.getLogger("nbcb")
+FALSE_WORDS = {"false", "0", "no", "off", "disable", "disabled", "stop", "n"}
+TRUE_WORDS = {"true", "1", "yes", "on", "enable", "enabled", "y"}
+
+
+# ----------------------------------------------------------------------------- helpers
+def resolve_var(raw):
+    """Value of a Dhan Cloud variable placeholder, or None if it was not substituted / empty."""
+    s = str(raw or "").strip()
+    if not s or (s.startswith("{" + "{") and s.endswith("}" + "}")) or s.lower() in ("none", "null"):
+        return None
+    return s
+
+
+def as_bool(raw):
+    s = resolve_var(raw)
+    if s is None:
+        return None
+    s = s.lower()
+    if s in TRUE_WORDS:
+        return True
+    if s in FALSE_WORDS:
+        return False
+    return None
+
+
+def build_config(overrides=None):
+    """The CONFIG block above as an object (overrides: dict of the same names, for tests/local runs)."""
+    g = globals()
+    cfg = {k: g[k] for k in _CONFIG_KEYS}
+    unknown = sorted(set(overrides or {}) - set(cfg))
+    if unknown:
+        raise KeyError("unknown config override(s): %s" % ", ".join(unknown))
+    cfg.update(overrides or {})
+    return SimpleNamespace(**cfg)
+
+
+class ISTFormatter(logging.Formatter):
+    def formatTime(self, record, datefmt=None):
+        return datetime.fromtimestamp(record.created, D.IST).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def setup_logging():
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+    root = logging.getLogger()
+    for h in list(root.handlers):
+        root.removeHandler(h)
+    h = logging.StreamHandler(sys.stdout)
+    h.setFormatter(ISTFormatter("%(asctime)s %(levelname)-7s %(name)s | %(message)s"))
+    root.addHandler(h)
+    root.setLevel(logging.INFO)
+    for noisy in ("websockets", "urllib3", "requests"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def fmt(x, nd=2):
+    if x is None:
+        return "-"
+    try:
+        if isinstance(x, float) and math.isnan(x):
+            return "nan"
+        return ("%." + str(nd) + "f") % float(x)
+    except (TypeError, ValueError):
+        return str(x)
+
+
+@dataclass
+class UState:
+    name: str
+    spot: object
+    fut: object
+    spot_store: object
+    fut_store: object
+    expiry: object = None
+    oi_from_api: bool = False
+    counts: dict = field(default_factory=lambda: {"candles": 0, "s1+": 0, "s1-": 0, "s2+": 0, "s2-": 0,
+                                                  "s3+": 0, "s3-": 0, "aligned": 0, "kronos_run": 0,
+                                                  "kronos_pass": 0, "entries": 0})
+
+
+@dataclass
+class CandleEval:
+    name: str
+    s1: object
+    s2: object
+    s3: object
+    direction: int = 0
+    aligned: bool = False
+    gate: object = None
+    decision: str = "NO TRADE"
+    skip: str = ""
+    data_ok: bool = True
+
+
+# ----------------------------------------------------------------------------- strategy
+class Strategy:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.clock = D.Clock()
+        self.cal = D.Calendar(cfg.NSE_HOLIDAYS, cfg.SESSION_START, cfg.SESSION_END)
+        self.client_id = resolve_var(cfg.CLIENT_ID)
+        self.token = resolve_var(cfg.ACCESS_TOKEN)
+        dv = as_bool(cfg.DRY_RUN_VAR)
+        self.dry = bool(cfg.DRY_RUN) if dv is None else dv
+        self.var_trading = as_bool(cfg.TRADING_ENABLED_VAR)
+        self.kill_url = resolve_var(cfg.KILL_SWITCH_URL_VAR)
+        self.url_enabled = True
+        self.dhan_ks_active = False
+        self.ks_refreshed = 0.0
+        self.live = LiveState(cfg, self.clock)
+        self.broker = None
+        self.master = None
+        self.gate = None
+        self.om = None
+        self.u = {}
+        self.position = None
+        self.charges = ChargeModel(cfg)
+        self.risk = DayRisk(cfg, self.charges)
+        self.mfeed = None
+        self.dfeed = None
+        self.stop_flag = False
+        self.today = self.clock.now().date()
+        self.eod_done = False
+        self.last_reconcile_b = 0
+        self.last_pos_check = 0.0
+        self.last_rest_quote = 0.0
+        self.last_health = 0.0
+        self.last_exit_try = 0.0
+        self.closed_checked = False
+
+    # ------------------------------------------------------------------ time
+    def t(self, hhmm, d=None):
+        return D.at(d or self.today, hhmm)
+
+    def market_open(self):
+        now = self.clock.now()
+        return self.t(self.cfg.SESSION_START) <= now <= self.t(self.cfg.SESSION_END)
+
+    # ----------------------------------------------------------------- start
+    def start(self):
+        c = self.cfg
+        log.info("=" * 78)
+        log.info("NB Confluence Buyer v1 | %s | mode=%s | stop=%s | engine=%s", self.today,
+                 "DRY_RUN (no orders)" if self.dry else "LIVE", c.STOP_MODE, c.KRONOS_ENGINE)
+        log.info("Variables: TRADING_ENABLED=%s KILL_SWITCH_URL=%s DRY_RUN_VAR=%s CLIENT_ID=%s ACCESS_TOKEN=%s",
+                 {None: "unset(->enabled)", True: "true", False: "false"}[self.var_trading],
+                 "set" if self.kill_url else "unset", {None: "unset", True: "true", False: "false"}[
+                     as_bool(c.DRY_RUN_VAR)], "set" if self.client_id else "MISSING",
+                 "set" if self.token else "MISSING")
+        log.info("Limits: loss cap Rs %.0f, max %d entries/day, %d open, entries %s-%s, square-off %s",
+                 c.DAILY_LOSS_CAP, c.MAX_ENTRIES_PER_DAY, c.MAX_OPEN_POSITIONS, c.ENTRY_START, c.ENTRY_END,
+                 c.SQUARE_OFF_TIME)
+        if not self.cal.is_trading_day(self.today):
+            log.info("Market closed today (weekend/NSE holiday). Nothing to do.")
+            return False
+        if self.clock.now() >= self.t(c.SESSION_END):
+            log.info("Market already closed for the day. Nothing to do.")
+            return False
+        if not self.client_id or not self.token:
+            log.critical("CLIENT_ID / ACCESS_TOKEN not available. On Dhan Cloud they are auto-synced Global "
+                         "Variables; for local runs use tools/run_local.py. Stopping.")
+            return False
+
+        from dhanhq import DhanContext, dhanhq
+        self.broker = Broker(dhanhq(DhanContext(self.client_id, self.token)), c)
+        r = self.broker.fund_limits()
+        if not r.ok:
+            log.critical("Dhan API check failed: %s", r.short())
+            if r.kind == "auth":
+                return False
+        else:
+            log.info("Funds: available=%s", fmt(self._available(r.data)))
+        skew = self.clock.calibrate(self.broker.last_http_date)
+        if skew is not None:
+            log.info("Clock vs Dhan server: %+.1fs%s", skew, " (corrected)" if self.clock.offset else "")
+
+        self.master = D.InstrumentMaster(D.download_master(c.INSTRUMENT_MASTER_URL, c.UNDERLYINGS))
+        for name in c.UNDERLYINGS:
+            spot = self.master.spot(name)
+            fut = self.master.futures(name, self.today, c.FUT_ROLL_ON_EXPIRY_DAY)
+            self.u[name] = UState(name, spot, fut, D.CandleStore(name + "-spot"), D.CandleStore(name + "-fut"))
+            log.info("%s: index id=%s | future %s id=%s lot=%d tick=%.2f expiry=%s", name, spot.security_id,
+                     fut.symbol, fut.security_id, fut.lot_size, fut.tick_size, fut.expiry)
+
+        self.gate = KronosGate(c, self.cal)
+        self.gate.load()
+
+        self.om = OrderManager(self.broker, c, self.clock, self.live, self.dry, c.TAG_PREFIX)
+        self.warmup()
+        self.load_expiries()
+        if not self.dry:
+            self.rebuild_state()
+        self.check_kill_switches(at_start=True)
+        if c.USE_BROKER_PNL_EXIT_BACKSTOP and not self.dry:
+            r = self.broker.set_pnl_exit(10 ** 7, float(c.DAILY_LOSS_CAP))
+            log.info("Broker P&L-exit backstop at -%s: %s", c.DAILY_LOSS_CAP, r.short())
+        self.start_feeds()
+        return True
+
+    @staticmethod
+    def _available(funds):
+        if not isinstance(funds, dict):
+            return None
+        for k in ("availabelBalance", "availableBalance", "available_balance"):
+            if k in funds:
+                try:
+                    return float(funds[k])
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    # ---------------------------------------------------------------- warm-up
+    def warmup(self):
+        c = self.cfg
+        for us in self.u.values():
+            for days in (c.HISTORY_DAYS, c.HISTORY_DAYS_MAX):
+                df, r = D.fetch_history(self.broker, us.fut, "FUTIDX", days, self.today, self.clock.ts(), oi=True)
+                if df is not None:
+                    us.fut_store.merge_api(df)
+                if len(us.fut_store) >= c.KRONOS_LOOKBACK:
+                    break
+            recent = us.fut_store.tail(30)
+            us.oi_from_api = bool(len(recent)) and bool((recent["oi"].fillna(0) > 0).mean() > 0.9)
+            df, r = D.fetch_history(self.broker, us.spot, "INDEX", c.HISTORY_DAYS, self.today, self.clock.ts(),
+                                    oi=False)
+            if df is not None:
+                us.spot_store.merge_api(df)
+            last = us.fut_store.last_start()
+            log.info("%s warm-up: futures %d candles (OI from history API: %s), index %d candles, last %s",
+                     us.name, len(us.fut_store), "yes" if us.oi_from_api else "NO -> live snapshots",
+                     len(us.spot_store), D.ist_from_epoch(last) if last else "-")
+            if len(us.fut_store) < c.KRONOS_LOOKBACK:
+                log.warning("%s: only %d futures candles (< %d): Kronos will skip until enough history",
+                            us.name, len(us.fut_store), c.KRONOS_LOOKBACK)
+
+    def load_expiries(self):
+        for us in self.u.values():
+            r = self.broker.expiry_list(us.spot.security_id, "IDX_I")
+            if r.ok:
+                us.expiry = D.choose_expiry(r.data, self.today)
+            log.info("%s option expiry: %s %s", us.name, us.expiry, "" if r.ok else r.short())
+
+    # --------------------------------------------------------- restart rebuild
+    def rebuild_state(self):
+        c = self.cfg
+        r = self.broker.order_list()
+        if not r.ok:
+            log.error("Order book unavailable for state rebuild: %s", r.short())
+            return
+        orders = r.data or []
+        ours = [o for o in orders if str(o.get("correlationId") or "").startswith(c.TAG_PREFIX + "-")]
+
+        def kind(o):
+            parts = str(o.get("correlationId")).split("-")
+            return parts[1][:1] if len(parts) > 1 and parts[1] else ""
+
+        def num(o):
+            parts = str(o.get("correlationId")).split("-")
+            try:
+                return int(parts[1][1:])
+            except (IndexError, ValueError):
+                return 0
+
+        def filled(o):
+            try:
+                return int(float(o.get("filledQty") or 0))
+            except (TypeError, ValueError):
+                return 0
+
+        entries = [o for o in ours if kind(o) == "E" and o.get("transactionType") == "BUY" and filled(o) > 0]
+        self.risk.entries = len({num(o) for o in entries})
+        sids = {str(o.get("securityId")) for o in entries}
+        for o in ours:
+            if filled(o) > 0:
+                tv = filled(o) * float(o.get("averageTradedPrice") or 0)
+                self.risk.charges += self.charges.order(str(o.get("transactionType")), tv)
+        for o in orders:
+            if str(o.get("securityId")) in sids and o.get("transactionType") == "SELL" and filled(o) > 0:
+                ts = self._order_ts(o)
+                if ts:
+                    self.risk.last_exit_ts = max(self.risk.last_exit_ts, ts)
+        pr = self.broker.positions()
+        if not pr.ok:
+            log.error("Positions unavailable for state rebuild: %s", pr.short())
+            return
+        open_pos = []
+        for p in pr.data or []:
+            sid = str(p.get("securityId"))
+            if sid not in sids:
+                continue
+            try:
+                self.risk.realized_gross += float(p.get("realizedProfit") or 0)
+            except (TypeError, ValueError):
+                pass
+            if int(float(p.get("netQty") or 0)) > 0:
+                open_pos.append(p)
+        log.info("REBUILD: entries today=%d, realised gross=%.2f, est. charges=%.2f, last exit=%s, open=%d",
+                 self.risk.entries, self.risk.realized_gross, self.risk.charges,
+                 D.ist_from_epoch(self.risk.last_exit_ts) if self.risk.last_exit_ts else "-", len(open_pos))
+        if open_pos:
+            self.adopt_position(open_pos[0], ours, num)
+        if self.risk.loss_cap_hit():
+            self.risk.halt("daily loss cap already reached before restart")
+
+    @staticmethod
+    def _order_ts(o):
+        for k in ("exchangeTime", "updateTime", "createTime"):
+            s = str(o.get(k) or "")
+            try:
+                return D.epoch_from_ist(datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S"))
+            except ValueError:
+                continue
+        return 0.0
+
+    def adopt_position(self, p, ours, num):
+        c = self.cfg
+        sid = str(p.get("securityId"))
+        contract = self.master.by_security(sid)
+        if contract is None or contract.option_type not in ("CE", "PE"):
+            log.error("Open position %s is not a known index option; not adopting", sid)
+            return
+        qty = int(float(p.get("netQty")))
+        entry = float(p.get("buyAvg") or p.get("costPrice") or 0)
+        mine = [o for o in ours if str(o.get("securityId")) == sid]
+        no = max([num(o) for o in mine] or [self.risk.entries or 1])
+        buys = [self._order_ts(o) for o in mine if o.get("transactionType") == "BUY"]
+        pos = Position(no, contract.underlying, 1 if contract.option_type == "CE" else -1, contract, qty, entry,
+                       max(buys) if buys and max(buys) else self.clock.ts(), high_water=entry, adopted=True)
+        if self._adopt_super_order(pos, sid):
+            self.position = pos
+            return
+        live_sl = [o for o in mine if o.get("transactionType") == "SELL" and o.get("orderStatus") in
+                   ("PENDING", "TRIGGERED", "TRANSIT", "PART_TRADED")
+                   and o.get("orderType") in ("STOP_LOSS", "STOP_LOSS_MARKET")]
+        if live_sl:
+            o = sorted(live_sl, key=self._order_ts)[-1]
+            pos.sl_order_id = str(o.get("orderId"))
+            pos.sl_trigger = float(o.get("triggerPrice") or 0)
+            pos.sl_limit = float(o.get("price") or 0)
+            pos.be_done = pos.sl_trigger >= entry
+            log.info("ADOPTED %s qty=%d entry=%.2f with live stop %s trigger=%.2f", contract.symbol, qty, entry,
+                     pos.sl_order_id, pos.sl_trigger)
+        else:
+            trig, dist, note = self.risk.initial_stop(entry, qty, contract.tick_size)
+            if trig is None:
+                trig = D.round_tick(entry * (1 - c.SL_MIN_PCT / 100.0), contract.tick_size, "up")
+            pos.sl_trigger = trig
+            res = self.om.place_stop(pos)
+            log.warning("ADOPTED %s qty=%d entry=%.2f without a live stop -> placed stop %.2f: %s",
+                        contract.symbol, qty, entry, trig, res)
+            if res != "OK":
+                self.position = pos
+                self.close_position("no exchange stop possible after restart (%s)" % res)
+                return
+        self.position = pos
+
+    def _adopt_super_order(self, pos, sid):
+        """In SUPER_ORDER mode the stop is a Super Order leg: adopt it instead of adding a second stop."""
+        if str(self.cfg.STOP_MODE).upper() != "SUPER_ORDER":
+            return False
+        r = self.broker.super_order_list()
+        if not r.ok or not isinstance(r.data, list):
+            return False
+        for so in r.data:
+            if str(so.get("securityId")) != sid or \
+                    not str(so.get("correlationId") or "").startswith(self.cfg.TAG_PREFIX + "-"):
+                continue
+            legs = {leg.get("legName"): leg for leg in (so.get("legDetails") or [])}
+            sl = legs.get("STOP_LOSS_LEG") or {}
+            if sl.get("orderStatus") in ("PENDING", "TRIGGERED", "TRANSIT", "PART_TRADED"):
+                pos.mode = "SUPER_ORDER"
+                pos.entry_order_id = pos.sl_order_id = str(so.get("orderId"))
+                pos.sl_trigger = pos.sl_limit = float(sl.get("price") or sl.get("triggerPrice") or 0)
+                pos.be_done = pos.sl_trigger >= pos.entry_price
+                log.info("ADOPTED %s qty=%d entry=%.2f with Super Order %s stop leg %.2f", pos.contract.symbol,
+                         pos.qty, pos.entry_price, pos.sl_order_id, pos.sl_trigger)
+                return True
+        return False
+
+    # ------------------------------------------------------------------ feeds
+    def start_feeds(self):
+        c = self.cfg
+        for us in self.u.values():
+            self.live.register(us.fut.security_id, "NSE_FNO", flow=True)
+            self.live.register(us.spot.security_id, "IDX_I", flow=False)
+        self.mfeed = MarketFeed(self.client_id, self.token, self.live, c, self.market_open)
+        for us in self.u.values():
+            self.mfeed.subscribe("NSE_FNO", us.fut.security_id, REQ_FULL)
+            self.mfeed.subscribe("IDX_I", us.spot.security_id, REQ_TICKER)
+        if self.position is not None:
+            self.subscribe_option(self.position.contract)
+        self.mfeed.start()
+        if c.USE_20_LEVEL_DEPTH:
+            self.dfeed = Depth20Feed(self.client_id, self.token, self.live, c, self.market_open)
+            for us in self.u.values():
+                self.dfeed.subscribe("NSE_FNO", us.fut.security_id, 23)
+            self.dfeed.start()
+        self.live.start_sampler()
+
+    def subscribe_option(self, contract):
+        self.live.register(contract.security_id, "NSE_FNO", flow=False)
+        if self.mfeed is not None:
+            self.mfeed.subscribe("NSE_FNO", contract.security_id, REQ_FULL)
+
+    # ------------------------------------------------------------------- loop
+    def loop(self):
+        c = self.cfg
+        nb = (math.floor(self.clock.ts() / 300.0) + 1) * 300
+        while not self.stop_flag:
+            ts = self.clock.ts()
+            now = self.clock.now()
+            try:
+                if self.position is not None:
+                    self.manage_position(ts, now)
+                if nb - c.KILL_SWITCH_REFRESH_LEAD_SECONDS <= ts < nb and self.ks_refreshed < nb - 300:
+                    self.refresh_kill_switches()
+                if ts >= nb + c.EVAL_DELAY_SECONDS:
+                    b, nb = nb, (math.floor(ts / 300.0) + 1) * 300
+                    if ts - b < 60:
+                        self.on_candle(b)
+                    else:
+                        log.warning("Skipped stale candle boundary %s", D.ist_from_epoch(b))
+                self.periodic(ts, now)
+            except Exception as e:
+                log.exception("Loop error (continuing): %s", e)
+                time.sleep(1.0)
+            if now >= self.t(c.EOD_SUMMARY_TIME) and not self.eod_done and self.position is None:
+                self.eod_summary()
+                break
+            if now >= self.t(c.SESSION_END):
+                break
+            time.sleep(c.LOOP_SLEEP_SECONDS)
+        if not self.eod_done:
+            self.eod_summary()
+
+    def periodic(self, ts, now):
+        c = self.cfg
+        if self.last_reconcile_b and ts >= self.last_reconcile_b + c.RECONCILE_DELAY_SECONDS:
+            b = self.last_reconcile_b
+            self.last_reconcile_b = 0
+            if self.position is None or self.position.status == "OPEN":
+                self.reconcile_history(b)
+        if ts - self.last_health >= 300:
+            self.last_health = ts
+            parts = []
+            for us in self.u.values():
+                sf = self.live.snapshot(us.fut.security_id) or {}
+                ss = self.live.snapshot(us.spot.security_id) or {}
+                parts.append("%s fut pk=%s spot pk=%s" % (us.name, sf.get("packets"), ss.get("packets")))
+            log.info("HEALTH feed=%s depth20=%s ltt_offset=%s | %s | api calls %s",
+                     "up" if self.live.feed_connected else "DOWN", "on" if self.live.depth20_ok else "off(5-level)",
+                     self.live.ltt_offset, "; ".join(parts), self.broker.calls if self.broker else {})
+        if not self.closed_checked and now >= self.t(c.NO_DATA_CLOSED_AFTER):
+            self.closed_checked = True
+            got = any((self.live.snapshot(us.fut.security_id) or {}).get("packets") for us in self.u.values())
+            todays = any(len(us.fut_store.today_rows(self.today)) for us in self.u.values())
+            if not got and not todays:
+                log.warning("No futures ticks and no candles by %s: treating the market as closed today.",
+                            c.NO_DATA_CLOSED_AFTER)
+                self.stop_flag = True
+        if self.live.fatal and not self.risk.halted:
+            self.risk.halt("market feed fatal disconnect %s" % self.live.fatal)
+        if self.broker is not None and self.broker.auth_failed and not self.risk.halted:
+            self.risk.halt("Dhan authentication failed (token expired?)")
+
+    # ------------------------------------------------------------- per candle
+    def on_candle(self, b):
+        c = self.cfg
+        start = b - 300
+        bt = D.ist_from_epoch(b)
+        if bt <= self.t(c.SESSION_START) or bt > self.t(c.SESSION_END):
+            return
+        t0 = time.time()
+        evals = {name: self.evaluate(us, start) for name, us in self.u.items()}
+
+        # exit rule on the open position's index
+        if self.position is not None and self.position.status == "OPEN":
+            us = self.u.get(self.position.underlying)
+            ev = evals.get(self.position.underlying)
+            if us is not None and ev is not None and ev.data_ok:
+                hit, e9 = S.ema_exit(us.spot_store.closes(), self.position.direction, c.PRICE_EMA_PERIOD)
+                if hit:
+                    self.close_position("signal exit: %s closed %s EMA9 %.2f" % (
+                        us.name, "below" if self.position.direction > 0 else "above", e9))
+
+        enabled, why = self.check_kill_switches()
+        if not enabled and self.position is not None:
+            self.close_position("kill switch: %s" % why)
+
+        block = self.risk.entry_block_reason(b, bt.strftime("%H:%M"), 1 if self.position is not None else 0)
+        if not block and not enabled:
+            block = "kill switch: %s" % why
+        if not block and (self.gate is None or not self.gate.ready):
+            block = "Kronos unavailable: %s" % (self.gate.error if self.gate else "not loaded")
+        if not block and self.broker.auth_failed:
+            block = "Dhan auth failed"
+
+        cands = [ev for ev in evals.values() if ev.aligned]
+        for ev in evals.values():
+            if not ev.aligned:
+                ev.decision = "NO TRADE"
+                ev.skip = ev.skip or "S1-S3 not aligned"
+        winner = None
+        if cands:
+            if block:
+                for ev in cands:
+                    ev.decision, ev.skip = "SKIP", block
+            else:
+                for ev in cands:
+                    us = self.u[ev.name]
+                    us.counts["kronos_run"] += 1
+                    ev.gate = self.gate.evaluate(us.fut_store, ev.direction)
+                    if ev.gate.passed:
+                        us.counts["kronos_pass"] += 1
+                    else:
+                        ev.decision, ev.skip = "SKIP", "Kronos: %s" % ev.gate.reason
+                passed = [ev for ev in cands if ev.gate is not None and ev.gate.passed]
+                if passed:
+                    order = {n: i for i, n in enumerate(c.TIE_BREAK_ORDER)}
+                    passed.sort(key=lambda e: (-e.gate.agree, order.get(e.name, 99)))
+                    winner = passed[0]
+                    for ev in passed[1:]:
+                        ev.decision, ev.skip = "SKIP", "other index won (Kronos %s vs %s)" % (
+                            ev.gate.votes(), winner.gate.votes())
+        if winner is not None:
+            ok, note = self.try_enter(winner)
+            winner.decision = ("ENTER %s" % ("CE" if winner.direction > 0 else "PE")) if ok else "SKIP"
+            winner.skip = "" if ok else note
+        for ev in evals.values():
+            self.log_candle(bt, ev)
+        log.info("candle %s processed in %.2fs", bt.strftime("%H:%M"), time.time() - t0)
+        self.last_reconcile_b = b
+
+    def evaluate(self, us, start):
+        c = self.cfg
+        us.counts["candles"] += 1
+        fut = self.live.close_candle(us.fut.security_id, start)
+        spot = self.live.close_candle(us.spot.security_id, start)
+        ev = CandleEval(us.name, S.Signal(), S.Signal(), S.Signal())
+        # candles built from ticks (official history replaces them ~40 s later)
+        if spot and spot.get("present"):
+            us.spot_store.upsert(start, spot["open"], spot["high"], spot["low"], spot["close"], 0, None, "tick")
+        oi = (fut or {}).get("oi") or None
+        if fut and fut.get("present"):
+            if not oi:
+                oi = self._quote_oi(us)      # OI snapshot from Market Quote at the close
+            us.fut_store.upsert(start, fut["open"], fut["high"], fut["low"], fut["close"], fut["volume"], oi, "tick")
+        if self._missing(us, start):         # feed gap / late start: fill older gaps from history
+            self.reconcile_history(start, quick=True, only=us)
+        if not us.spot_store.has(start) or not us.fut_store.has(start):
+            ev.data_ok = False
+            ev.skip = "candle data unavailable"
+            return ev
+        if self._missing(us, start):
+            ev.data_ok = False
+            ev.skip = "history gap before this candle"
+            return ev
+        fclose = us.fut_store.closes()
+        ev.s1 = S.s1_oi(fclose, us.fut_store.ois(), c.OI_EMA_PERIOD, c.OI_CROSS_LOOKBACK)
+        ev.s2 = S.s2_price(us.spot_store.closes(), c.PRICE_EMA_PERIOD, c.PRICE_CROSS_LOOKBACK, c.WHIPSAW_WINDOW,
+                           c.WHIPSAW_MAX_CROSSES)
+        vwap = (fut or {}).get("atp") or D.session_vwap(us.fut_store, self.today)
+        ev.s3 = S.s3_orderflow(fut, float(fclose[-1]), vwap, c.DELTA_MIN_FRACTION, c.IMBALANCE_BULL,
+                               c.IMBALANCE_BEAR, c.MAX_FEED_GAP_SECONDS, c.MIN_DEPTH_SAMPLES)
+        for key, sig in (("s1", ev.s1), ("s2", ev.s2), ("s3", ev.s3)):
+            if sig.direction > 0:
+                us.counts[key + "+"] += 1
+            elif sig.direction < 0:
+                us.counts[key + "-"] += 1
+        d = ev.s1.direction
+        ev.aligned = d != 0 and d == ev.s2.direction == ev.s3.direction
+        ev.direction = d if ev.aligned else 0
+        if ev.aligned:
+            us.counts["aligned"] += 1
+        return ev
+
+    def _needs_prev(self, start):
+        return D.ist_from_epoch(start).time() > D.parse_hhmm(self.cfg.SESSION_START)
+
+    def _missing(self, us, start):
+        """True if this candle, or the one before it (except at the session open), is not in a store."""
+        for store in (us.spot_store, us.fut_store):
+            if not store.has(start) or (self._needs_prev(start) and not store.has(start - 300)):
+                return True
+        return False
+
+    def _quote_oi(self, us):
+        r = self.broker.quote("NSE_FNO", [us.fut.security_id])
+        if r.ok and us.fut.security_id in (r.data or {}):
+            try:
+                return float(r.data[us.fut.security_id].get("oi") or 0) or None
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def reconcile_history(self, b, quick=False, only=None):
+        """Replace tick-built candles with the official ones from the history API (candles before `b`)."""
+        for us in ([only] if only is not None else list(self.u.values())):
+            for contract, store, instr, oi in ((us.fut, us.fut_store, "FUTIDX", True),
+                                               (us.spot, us.spot_store, "INDEX", False)):
+                df, r = D.fetch_history(self.broker, contract, instr, 1 if quick else 3, self.today,
+                                        self.clock.ts(), oi=oi)
+                if df is not None and len(df):
+                    store.merge_api(df[df.index < b])
+                elif r is not None and not r.ok:
+                    log.warning("history refresh %s: %s", contract.symbol, r.short())
+
+    def log_candle(self, bt, ev):
+        s1, s2, s3 = ev.s1.values, ev.s2.values, ev.s3.values
+        g = ev.gate
+        log.info("CANDLE %s %-9s | OI=%s OI_EMA=%s S1=%+d(%s) | close=%s EMA9=%s S2=%+d(%s) | delta=%s vol=%s "
+                 "imb=%s[%s] VWAP=%s fut=%s S3=%+d(%s) | KRONOS votes=%s median=%s%% (%ss) | DECISION=%s | skip=%s",
+                 bt.strftime("%H:%M"), ev.name, fmt(s1.get("oi"), 0), fmt(s1.get("oi_ema"), 0), ev.s1.direction,
+                 ev.s1.reason, fmt(s2.get("close")), fmt(s2.get("ema9")), ev.s2.direction, ev.s2.reason,
+                 fmt(s3.get("delta"), 0), fmt(s3.get("volume"), 0), fmt(s3.get("imbalance"), 3),
+                 s3.get("depth_src") or "-", fmt(s3.get("vwap")), fmt(s3.get("fut_close")), ev.s3.direction,
+                 ev.s3.reason, g.votes() if g else "-", fmt(g.median_move_pct, 3) if g and g.ran else "-",
+                 fmt(g.elapsed, 1) if g else "-", ev.decision, ev.skip or "-")
+
+    # ------------------------------------------------------------------ entry
+    def try_enter(self, ev):
+        c = self.cfg
+        us = self.u[ev.name]
+        side = "CE" if ev.direction > 0 else "PE"
+        if us.expiry is None:
+            self.load_expiries()
+            if us.expiry is None:
+                return False, "no option expiry available"
+        r = self.broker.option_chain(us.spot.security_id, "IDX_I", us.expiry.isoformat())
+        if not r.ok:
+            return False, "option chain: %s" % r.short()
+        atm = D.pick_atm(r.data)
+        if atm is None:
+            return False, "option chain empty"
+        spot, strike, ce, pe = atm
+        leg = ce if side == "CE" else pe
+        sid = str(leg.get("security_id") or "")
+        contract = self.master.by_security(sid) if sid else None
+        if contract is None:
+            contract = self.master.option(us.name, us.expiry, strike, side)
+        if contract is None or contract.option_type != side or contract.expiry != us.expiry \
+                or abs(contract.strike - strike) > 1e-6 or contract.underlying != us.name:
+            return False, "ATM %s %s not matched in instrument master (chain id %s)" % (strike, side, sid)
+        qty = contract.lot_size * int(c.LOTS)
+        if qty <= 0:
+            return False, "lot size missing"
+        ltp, bid, ask = self.om.quote(contract, max_age=1.0)
+        if not ltp or not bid or not ask or ask <= 0:
+            return False, "no live quote for %s" % contract.symbol
+        spread_pct = (ask - bid) / ltp * 100.0
+        if spread_pct > c.MAX_SPREAD_PCT:
+            return False, "spread %.2f%% > %.2f%% (bid %.2f ask %.2f)" % (spread_pct, c.MAX_SPREAD_PCT, bid, ask)
+        est_rt = self.charges.round_trip(ask * qty, ask * qty)
+        trig, dist, note = self.risk.initial_stop(ask, qty, contract.tick_size, est_rt)
+        if trig is None:
+            return False, note
+        fr = self.broker.fund_limits()
+        avail = self._available(fr.data) if fr.ok else None
+        need = ask * qty * (1 + c.FUNDS_BUFFER_PCT / 100.0) + est_rt
+        net = self.om.net_qty(contract.security_id, any_product=True, read_in_dry_run=True)
+        problem = ""
+        if avail is None:
+            problem = "funds unavailable: %s" % (fr.short() if not fr.ok else "no balance field")
+        elif avail < need:
+            problem = "insufficient funds %.0f < %.0f" % (avail, need)
+        elif net is None:
+            problem = "positions unavailable"
+        elif net != 0:
+            problem = "existing position in %s (net %d)" % (contract.symbol, net)
+        if problem:
+            if not self.dry:
+                return False, problem
+            log.info("[DRY_RUN] pre-entry check would block a live entry (%s); simulating anyway", problem)
+        log.info("ENTRY %s %s %s strike=%s spot=%.2f ltp=%.2f bid=%.2f ask=%.2f spread=%.2f%% qty=%d plan:%s",
+                 ev.name, side, contract.symbol, strike, spot, ltp, bid, ask, spread_pct, qty, note)
+        self.subscribe_option(contract)
+        no = self.risk.entries + 1
+
+        def sl_fn(px):
+            t2, _, n2 = self.risk.initial_stop(px, qty, contract.tick_size, self.charges.round_trip(px * qty, px * qty))
+            return t2, n2
+
+        pos, note = self.om.enter(no, ev.name, ev.direction, contract, ask, qty, sl_fn)
+        if pos is None:
+            return False, note
+        self.risk.entries += 1
+        us.counts["entries"] += 1
+        self.risk.charges += self.charges.order("BUY", pos.entry_price * pos.qty)
+        self.position = pos
+        trig, dist, snote = self.risk.initial_stop(pos.entry_price, pos.qty, contract.tick_size,
+                                                    self.charges.order("SELL", pos.entry_price * pos.qty))
+        if trig is None:
+            log.error("Stop not computable after fill (%s): exiting immediately", snote)
+            self.close_position("risk budget exhausted after fill")
+            return False, snote
+        pos.sl_trigger = trig
+        res = self.om.place_stop(pos)
+        if res != "OK":
+            self.close_position("exchange stop-loss %s" % res)
+            return False, "stop %s" % res
+        log.info("POSITION OPEN #%d %s %s qty=%d entry=%.2f SL=%.2f (limit %.2f) %s", pos.no, ev.name,
+                 contract.symbol, pos.qty, pos.entry_price, pos.sl_trigger, pos.sl_limit, snote)
+        return True, "filled @ %.2f" % pos.entry_price
+
+    # ------------------------------------------------------------- management
+    def manage_position(self, ts, now):
+        c = self.cfg
+        pos = self.position
+        if pos.status == "EXITING":
+            if ts - self.last_exit_try >= 10:
+                self.close_position(pos.exit_reason or "retry exit")
+            return
+        q = self.live.quote(pos.contract.security_id)
+        ltp = bid = None
+        if q is not None and q[3] <= 5:
+            ltp, bid = q[0], q[1]
+        elif ts - self.last_rest_quote >= 3:
+            self.last_rest_quote = ts
+            ltp, bid, _ = self.om.quote(pos.contract)
+        if ltp:
+            pos.high_water = max(pos.high_water, ltp)
+        near_stop = ltp is not None and ltp <= pos.sl_trigger * 1.02
+        if ts - pos.last_poll_ts >= (0.5 if near_stop else c.STOP_POLL_SECONDS):
+            pos.last_poll_ts = ts
+            st = self.om.poll_stop(pos)
+            if st == "STOPPED":
+                self.on_closed(pos, "stop-loss hit")
+                return
+            if st == "TRIGGERED":
+                if not pos.triggered_ts:
+                    pos.triggered_ts = ts
+                    log.warning("Stop %s triggered (ltp %s, limit %.2f): waiting %ss for the fill",
+                                pos.sl_order_id, fmt(ltp), pos.sl_limit, c.STOP_TRIGGER_GRACE_SECONDS)
+                elif ts - pos.triggered_ts >= c.STOP_TRIGGER_GRACE_SECONDS:
+                    self.close_position("stop triggered but its limit %.2f did not fill" % pos.sl_limit)
+                    return
+            else:
+                pos.triggered_ts = 0.0
+            if st == "MISSING":
+                net = self.om.net_qty(pos.contract.security_id)
+                if net is not None and net <= 0:
+                    self.on_closed(pos, "position closed outside the strategy")
+                    return
+                log.error("Stop order missing while position open: re-placing")
+                res = self.om.place_stop(pos)
+                if res != "OK":
+                    self.close_position("stop could not be re-placed (%s)" % res)
+                    return
+        if now >= self.t(c.SQUARE_OFF_TIME):
+            self.close_position("EOD square-off %s" % c.SQUARE_OFF_TIME)
+            return
+        if ltp:
+            mtm = (ltp - pos.entry_price) * pos.qty
+            if self.risk.loss_cap_hit(mtm, self.charges.order("SELL", ltp * pos.qty)):
+                self.risk.halt("daily loss cap Rs %.0f hit (realised %.0f, open MTM %.0f)" % (
+                    c.DAILY_LOSS_CAP, self.risk.realized_net(), mtm))
+                self.close_position("daily loss cap")
+                return
+            new_sl, be, note = trailing_stop(pos.entry_price, pos.high_water, ltp, pos.sl_trigger, pos.be_done, c,
+                                             pos.tick)
+            if new_sl is None or new_sl <= pos.sl_trigger:
+                pos.be_done = be
+            elif ts - pos.last_modify_ts >= c.MIN_MODIFY_INTERVAL_SECONDS:
+                pos.last_modify_ts = ts
+                old = pos.sl_trigger
+                if self.om.modify_stop(pos, new_sl):
+                    pos.be_done = be
+                    log.info("SL %.2f -> %.2f (%s) ltp=%.2f high=%.2f", old, new_sl, note, ltp, pos.high_water)
+        if not self.dry and ts - self.last_pos_check >= c.POSITION_RECONCILE_SECONDS:
+            self.last_pos_check = ts
+            net = self.om.net_qty(pos.contract.security_id)
+            if net is not None and net <= 0 and self.position is pos:
+                st = self.om.poll_stop(pos)
+                self.on_closed(pos, "stop-loss hit" if st == "STOPPED" else "position closed outside the strategy")
+
+    def close_position(self, reason):
+        pos = self.position
+        if pos is None:
+            return
+        self.last_exit_try = self.clock.ts()
+        ok = self.om.exit(pos, reason)
+        if ok:
+            self.on_closed(pos, reason)
+        else:
+            pos.status = "EXITING"
+            pos.exit_reason = reason
+            log.critical("EXIT FAILED for %s (%s): retrying every 10s; exchange stop stays as protection",
+                         pos.contract.symbol, reason)
+
+    def on_closed(self, pos, reason):
+        if self.position is not pos:
+            return
+        self.om.cancel_stop(pos)
+        px = pos.exit_price
+        if not px:
+            ltp, bid, _ = self.om.quote(pos.contract)
+            px = bid or ltp or pos.sl_trigger
+        gross = (px - pos.entry_price) * pos.qty
+        ch_exit = self.charges.order("SELL", px * pos.qty)
+        ch_entry = self.charges.order("BUY", pos.entry_price * pos.qty)
+        self.risk.realized_gross += gross
+        self.risk.charges += ch_exit
+        self.risk.last_exit_ts = pos.exit_ts or self.clock.ts()
+        rec = TradeRecord(pos.no, pos.underlying, pos.contract.symbol, pos.side, pos.qty,
+                          D.ist_from_epoch(pos.entry_ts).strftime("%H:%M:%S"), pos.entry_price,
+                          D.ist_from_epoch(self.risk.last_exit_ts).strftime("%H:%M:%S"), px, reason, gross,
+                          ch_entry + ch_exit)
+        self.risk.trades.append(rec)
+        self.position = None
+        log.info("TRADE CLOSED #%d %s %s qty=%d entry=%.2f exit=%.2f gross=%+.2f charges=%.2f net=%+.2f | "
+                 "day net=%+.2f | %s", rec.no, rec.underlying, rec.symbol, rec.qty, rec.entry_price, px, gross,
+                 rec.charges, rec.net, self.risk.realized_net(), reason)
+        if self.risk.loss_cap_hit():
+            self.risk.halt("daily loss cap reached")
+
+    # ----------------------------------------------------------- kill switches
+    def refresh_kill_switches(self):
+        """Network part of the kill switches (run ahead of each candle close, never on the hot path)."""
+        c = self.cfg
+        self.ks_refreshed = self.clock.ts()
+        if self.kill_url:
+            try:
+                rr = requests.get(self.kill_url, timeout=4)
+                if rr.status_code == 200:
+                    txt = rr.text.strip()
+                    val = None
+                    try:
+                        j = json.loads(txt)
+                        if isinstance(j, dict):
+                            for k, v in j.items():
+                                if str(k).lower() == "trading_enabled":
+                                    val = as_bool(str(v))
+                        else:
+                            val = as_bool(str(j))
+                    except ValueError:
+                        val = as_bool(txt.splitlines()[0] if txt else "")
+                    if val is not None and val != self.url_enabled:
+                        log.warning("KILL_SWITCH_URL -> trading %s", "ENABLED" if val else "DISABLED")
+                    if val is not None:
+                        self.url_enabled = val
+                    else:
+                        log.warning("KILL_SWITCH_URL: unrecognised content (keeping last state: %s)",
+                                    self.url_enabled)
+                else:
+                    log.warning("KILL_SWITCH_URL HTTP %s (keeping last state: %s)", rr.status_code, self.url_enabled)
+            except requests.RequestException as e:
+                log.warning("KILL_SWITCH_URL unreachable (%s); keeping last state: %s", type(e).__name__,
+                            self.url_enabled)
+        if c.CHECK_DHAN_KILL_SWITCH and self.broker is not None and not self.dry:
+            r = self.broker.kill_switch_status()
+            if r.ok and isinstance(r.data, dict):
+                active = str(r.data.get("killSwitchStatus", "")).upper() in ("ACTIVE", "ACTIVATE", "ACTIVATED")
+                if active != self.dhan_ks_active:
+                    log.warning("Dhan account kill switch is %s", "ACTIVE" if active else "inactive")
+                self.dhan_ks_active = active
+
+    def kill_switch_state(self):
+        """(enabled, reason) from TRADING_ENABLED, KILL_SWITCH_URL and Dhan's account kill switch."""
+        if self.var_trading is False:
+            return False, "TRADING_ENABLED=false"
+        if self.kill_url and not self.url_enabled:
+            return False, "KILL_SWITCH_URL says disabled"
+        if self.dhan_ks_active:
+            return False, "Dhan account kill switch ACTIVE"
+        return True, ""
+
+    def check_kill_switches(self, at_start=False):
+        if at_start:
+            self.refresh_kill_switches()
+        enabled, why = self.kill_switch_state()
+        if at_start and not enabled:
+            log.warning("Kill switch (%s): no new entries; any open position will be exited.", why)
+            if self.position is not None:
+                self.close_position("kill switch: %s" % why)
+        return enabled, why
+
+    # --------------------------------------------------------------- EOD
+    def eod_summary(self):
+        self.eod_done = True
+        rk = self.risk
+        log.info("=" * 78)
+        log.info("EOD SUMMARY %s (%s)", self.today, "DRY_RUN" if self.dry else "LIVE")
+        if not rk.trades:
+            log.info("Trades: none")
+        for t in rk.trades:
+            log.info("Trade #%d %s %s %s qty=%d in %s @ %.2f out %s @ %.2f | gross %+.2f charges %.2f net %+.2f | %s",
+                     t.no, t.underlying, t.side, t.symbol, t.qty, t.entry_time, t.entry_price, t.exit_time,
+                     t.exit_price, t.gross, t.charges, t.net, t.exit_reason)
+        log.info("Entries %d | realised gross %+.2f | est. charges %.2f | net %+.2f | halted: %s",
+                 rk.entries, rk.realized_gross, rk.charges, rk.realized_net(), rk.halt_reason or "no")
+        for us in self.u.values():
+            k = us.counts
+            log.info("Signals %-9s candles=%d S1 +%d/-%d S2 +%d/-%d S3 +%d/-%d aligned=%d kronos run=%d pass=%d "
+                     "entries=%d", us.name, k["candles"], k["s1+"], k["s1-"], k["s2+"], k["s2-"], k["s3+"],
+                     k["s3-"], k["aligned"], k["kronos_run"], k["kronos_pass"], k["entries"])
+        if self.position is not None:
+            log.warning("Position still open at EOD report: %s (exchange stop %s)", self.position.contract.symbol,
+                        self.position.sl_order_id)
+        log.info("=" * 78)
+
+    def shutdown(self):
+        for f in (self.mfeed, self.dfeed):
+            if f is not None:
+                f.stop()
+        self.live.stop()
+        if self.gate is not None:
+            self.gate.shutdown()
+        if self.position is not None:
+            log.warning("Stopping with an open position %s; its exchange stop-loss order stays live.",
+                        self.position.contract.symbol)
+
+
+def run(overrides=None):
+    setup_logging()
+    cfg = build_config(overrides)
+    strat = Strategy(cfg)
+
+    def on_term(signum, frame):
+        log.warning("Signal %s received: stopping after this iteration", signum)
+        strat.stop_flag = True
+
+    try:
+        signal.signal(signal.SIGTERM, on_term)
+    except (ValueError, OSError):
+        pass
+    try:
+        if strat.start():
+            strat.loop()
+    except KeyboardInterrupt:
+        log.warning("Interrupted")
+    except Exception as e:
+        log.exception("Fatal error: %s", e)
+    finally:
+        strat.shutdown()
+        log.info("Strategy process finished.")
+
+
+if __name__ == "__main__":
+    run()
