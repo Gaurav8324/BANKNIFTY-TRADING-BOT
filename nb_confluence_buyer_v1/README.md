@@ -579,7 +579,7 @@ python tools/run_local.py --dry-run --set DAILY_LOSS_CAP=1500 --set KRONOS_ENGIN
 - [Execution environment](https://docs.dhanhq.co/cloud/core-concepts/execution-environment)
 - [Code scanner](https://docs.dhanhq.co/cloud/security/code-scanner)
 
-**DhanHQ v2 API documentation (docs.dhanhq.co/docs/v2):**
+**DhanHQ v2 API documentation ([dhanhq.co/docs/v2](https://dhanhq.co/docs/v2/), also at [docs.dhanhq.co/api/v2](https://docs.dhanhq.co/api/v2/annexure)):**
 - orders, Super Order, historical data, market quote, option chain
 - live market feed, 20-level depth
 - funds, positions, kill switch
