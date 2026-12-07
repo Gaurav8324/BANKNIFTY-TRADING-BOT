@@ -222,6 +222,11 @@ nb_confluence_buyer_v1/
    - a HEALTH line every 5 minutes
    - every order request and response
    - an EOD SUMMARY at 15:20
+**If Dhan Cloud keeps only one file** (uploaded files disappear, or the run log says `No code found in script data`), use the single-file build instead:
+- Upload **only** `single_file/main.py`. It has all nine modules merged, with the CONFIG block and variable placeholders still at the top.
+- Delete every other file in the strategy.
+- To rebuild it after editing the modules: `python tools/build_single_file.py`. The whole test suite also passes against the merged file.
+
 8. **Go live.** After a clean paper session, set `DRY_RUN` to `false` (or delete the variable) and restart.
 
 ---
