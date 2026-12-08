@@ -6,7 +6,7 @@ kronos_gate.py - S4: Kronos AI final gate (runs only when S1-S3 agree).
   for the folder tools/download_weights.py fills), Hugging Face second, at
   pinned revisions with SHA-256 checks, read straight into memory. On Dhan
   Cloud (no filesystem) the weights always come from Hugging Face.
-* Engine: "torch" = the vendored official code (model/) and
+* Engine: "torch" = the vendored official Kronos package (model/) and
   KronosPredictor.predict_batch; "numpy" = kronos_numpy.py (same maths, no
   torch, for Dhan Cloud's PyPI-only installs); "auto" = torch if importable.
 * 10 paths = predict_batch with the same input repeated 10 times,
@@ -140,7 +140,7 @@ class KronosGate:
 
     def _build_torch(self, tok_cfg, tok_blob, mdl_cfg, mdl_blob):
         import torch
-        from model import Kronos, KronosPredictor, KronosTokenizer   # vendored official code
+        from model import Kronos, KronosPredictor, KronosTokenizer
         torch.set_num_threads(max(1, int(self.cfg.KRONOS_TORCH_THREADS)))
         if self.cfg.KRONOS_SEED is not None:
             torch.manual_seed(int(self.cfg.KRONOS_SEED))

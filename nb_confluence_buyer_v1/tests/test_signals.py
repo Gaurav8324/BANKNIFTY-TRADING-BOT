@@ -156,3 +156,13 @@ def test_ema_exit_modes():
     assert S.ema_exit(stay, +1, mode="close")[0] and not S.ema_exit(stay, +1, mode="cross")[0]
     assert not S.ema_exit(cross, +1, mode="off")[0]
     assert not S.ema_exit(cross, -1, mode="cross")[0]
+
+
+def test_config_snapshot_lists_every_config_setting():
+    import ast
+    from pathlib import Path
+    import main
+    src = Path(main.__file__).read_text(encoding="utf-8").split("# ============================ END OF CONFIG")[0]
+    keys = {t.id for n in ast.parse(src).body if isinstance(n, ast.Assign)
+            for t in n.targets if isinstance(t, ast.Name) and t.id.isupper()}
+    assert keys and keys == set(main._CONFIG)

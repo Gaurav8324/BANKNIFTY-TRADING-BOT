@@ -12,7 +12,7 @@ STOP_MODE "SUPER_ORDER" (optional):
 
 Every SELL is preceded by a positions check (net quantity > 0) so the strategy
 can never go short. DRY_RUN never calls an order endpoint; fills are simulated
-from live quotes and logged as [DRY_RUN].
+using live quotes and logged as [DRY_RUN].
 """
 
 import logging

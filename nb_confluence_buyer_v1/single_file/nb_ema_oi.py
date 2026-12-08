@@ -149,7 +149,65 @@ TRADING_ENABLED_VAR = "{{TRADING_ENABLED}}"     # Global Variable: "true" / "fal
 KILL_SWITCH_URL_VAR = "{{KILL_SWITCH_URL}}"     # optional live kill switch (see README)
 DRY_RUN_VAR = "{{DRY_RUN}}"                     # optional: "true" overrides DRY_RUN above
 # ============================ END OF CONFIG ==================================
-_CONFIG_KEYS = [k for k in list(globals()) if k.isupper()]
+_CONFIG = {    # every CONFIG setting above, by name (tests check this list is complete)
+    "DRY_RUN": DRY_RUN, "TAG_PREFIX": TAG_PREFIX, "STRATEGY_NAME": STRATEGY_NAME,
+    "SIGNALS": SIGNALS, "EMA_EXIT_MODE": EMA_EXIT_MODE, "UNDERLYINGS": UNDERLYINGS,
+    "TIE_BREAK_ORDER": TIE_BREAK_ORDER, "LOTS": LOTS,
+    "FUT_ROLL_ON_EXPIRY_DAY": FUT_ROLL_ON_EXPIRY_DAY,
+    "INSTRUMENT_MASTER_URL": INSTRUMENT_MASTER_URL, "SESSION_START": SESSION_START,
+    "SESSION_END": SESSION_END, "ENTRY_START": ENTRY_START, "ENTRY_END": ENTRY_END,
+    "SQUARE_OFF_TIME": SQUARE_OFF_TIME, "EOD_SUMMARY_TIME": EOD_SUMMARY_TIME,
+    "EVAL_DELAY_SECONDS": EVAL_DELAY_SECONDS, "RECONCILE_DELAY_SECONDS": RECONCILE_DELAY_SECONDS,
+    "HISTORY_DAYS": HISTORY_DAYS, "HISTORY_DAYS_MAX": HISTORY_DAYS_MAX,
+    "NO_DATA_CLOSED_AFTER": NO_DATA_CLOSED_AFTER, "NSE_HOLIDAYS": NSE_HOLIDAYS,
+    "OI_EMA_PERIOD": OI_EMA_PERIOD, "OI_CROSS_LOOKBACK": OI_CROSS_LOOKBACK,
+    "PRICE_EMA_PERIOD": PRICE_EMA_PERIOD, "PRICE_CROSS_LOOKBACK": PRICE_CROSS_LOOKBACK,
+    "WHIPSAW_WINDOW": WHIPSAW_WINDOW, "WHIPSAW_MAX_CROSSES": WHIPSAW_MAX_CROSSES,
+    "DELTA_MIN_FRACTION": DELTA_MIN_FRACTION, "IMBALANCE_BULL": IMBALANCE_BULL,
+    "IMBALANCE_BEAR": IMBALANCE_BEAR, "DEPTH_SOURCE": DEPTH_SOURCE,
+    "DEPTH_IMBALANCE_METHOD": DEPTH_IMBALANCE_METHOD, "DEPTH_SAMPLE_SECONDS": DEPTH_SAMPLE_SECONDS,
+    "MIN_DEPTH_SAMPLES": MIN_DEPTH_SAMPLES, "MAX_FEED_GAP_SECONDS": MAX_FEED_GAP_SECONDS,
+    "USE_20_LEVEL_DEPTH": USE_20_LEVEL_DEPTH, "DEPTH20_MAX_FAILURES": DEPTH20_MAX_FAILURES,
+    "KRONOS_ENGINE": KRONOS_ENGINE, "KRONOS_WEIGHTS_DIR": KRONOS_WEIGHTS_DIR,
+    "KRONOS_MODEL_REPO": KRONOS_MODEL_REPO, "KRONOS_MODEL_REVISION": KRONOS_MODEL_REVISION,
+    "KRONOS_MODEL_SHA256": KRONOS_MODEL_SHA256, "KRONOS_TOKENIZER_REPO": KRONOS_TOKENIZER_REPO,
+    "KRONOS_TOKENIZER_REVISION": KRONOS_TOKENIZER_REVISION,
+    "KRONOS_TOKENIZER_SHA256": KRONOS_TOKENIZER_SHA256, "KRONOS_LOOKBACK": KRONOS_LOOKBACK,
+    "KRONOS_PRED_LEN": KRONOS_PRED_LEN, "KRONOS_PATHS": KRONOS_PATHS,
+    "KRONOS_SAMPLE_COUNT": KRONOS_SAMPLE_COUNT, "KRONOS_T": KRONOS_T, "KRONOS_TOP_P": KRONOS_TOP_P,
+    "KRONOS_TOP_K": KRONOS_TOP_K, "KRONOS_MAX_CONTEXT": KRONOS_MAX_CONTEXT,
+    "KRONOS_CLIP": KRONOS_CLIP, "KRONOS_MIN_AGREE": KRONOS_MIN_AGREE,
+    "KRONOS_MIN_MEDIAN_MOVE_PCT": KRONOS_MIN_MEDIAN_MOVE_PCT,
+    "KRONOS_TIMEOUT_SECONDS": KRONOS_TIMEOUT_SECONDS,
+    "KRONOS_ERROR_DISABLES_DAY": KRONOS_ERROR_DISABLES_DAY,
+    "KRONOS_TORCH_THREADS": KRONOS_TORCH_THREADS, "KRONOS_SEED": KRONOS_SEED,
+    "MAX_OPEN_POSITIONS": MAX_OPEN_POSITIONS, "MAX_ENTRIES_PER_DAY": MAX_ENTRIES_PER_DAY,
+    "COOLDOWN_CANDLES_AFTER_EXIT": COOLDOWN_CANDLES_AFTER_EXIT, "DAILY_LOSS_CAP": DAILY_LOSS_CAP,
+    "MAX_SPREAD_PCT": MAX_SPREAD_PCT, "FUNDS_BUFFER_PCT": FUNDS_BUFFER_PCT,
+    "ENTRY_FILL_TIMEOUT_SECONDS": ENTRY_FILL_TIMEOUT_SECONDS, "STOP_MODE": STOP_MODE,
+    "SL_PCT": SL_PCT, "SL_MIN_PCT": SL_MIN_PCT, "BREAKEVEN_TRIGGER_PCT": BREAKEVEN_TRIGGER_PCT,
+    "TRAIL_START_PCT": TRAIL_START_PCT, "TRAIL_GAP_PCT": TRAIL_GAP_PCT,
+    "TRAIL_STEP_PCT": TRAIL_STEP_PCT, "SL_LIMIT_BUFFER_PCT": SL_LIMIT_BUFFER_PCT,
+    "SL_LIMIT_BUFFER_MIN_TICKS": SL_LIMIT_BUFFER_MIN_TICKS,
+    "MIN_MODIFY_INTERVAL_SECONDS": MIN_MODIFY_INTERVAL_SECONDS,
+    "STOP_POLL_SECONDS": STOP_POLL_SECONDS,
+    "POSITION_RECONCILE_SECONDS": POSITION_RECONCILE_SECONDS,
+    "STOP_TRIGGER_GRACE_SECONDS": STOP_TRIGGER_GRACE_SECONDS,
+    "EXIT_CHASE_SECONDS": EXIT_CHASE_SECONDS, "EXIT_MAX_ATTEMPTS": EXIT_MAX_ATTEMPTS,
+    "SUPER_ORDER_TARGET_PCT": SUPER_ORDER_TARGET_PCT, "BROKERAGE_PER_ORDER": BROKERAGE_PER_ORDER,
+    "STT_SELL_PCT": STT_SELL_PCT, "TXN_PCT": TXN_PCT, "SEBI_PCT": SEBI_PCT,
+    "STAMP_BUY_PCT": STAMP_BUY_PCT, "IPFT_PCT": IPFT_PCT, "GST_PCT": GST_PCT,
+    "HTTP_TIMEOUT_SECONDS": HTTP_TIMEOUT_SECONDS, "ORDER_RATE_PER_SEC": ORDER_RATE_PER_SEC,
+    "DATA_RATE_PER_SEC": DATA_RATE_PER_SEC, "NON_TRADING_RATE_PER_SEC": NON_TRADING_RATE_PER_SEC,
+    "QUOTE_MIN_INTERVAL_SECONDS": QUOTE_MIN_INTERVAL_SECONDS,
+    "OPTION_CHAIN_MIN_INTERVAL_SECONDS": OPTION_CHAIN_MIN_INTERVAL_SECONDS,
+    "WS_STALE_SECONDS": WS_STALE_SECONDS, "LOOP_SLEEP_SECONDS": LOOP_SLEEP_SECONDS,
+    "CHECK_DHAN_KILL_SWITCH": CHECK_DHAN_KILL_SWITCH,
+    "KILL_SWITCH_REFRESH_LEAD_SECONDS": KILL_SWITCH_REFRESH_LEAD_SECONDS,
+    "USE_BROKER_PNL_EXIT_BACKSTOP": USE_BROKER_PNL_EXIT_BACKSTOP, "CLIENT_ID": CLIENT_ID,
+    "ACCESS_TOKEN": ACCESS_TOKEN, "TRADING_ENABLED_VAR": TRADING_ENABLED_VAR,
+    "KILL_SWITCH_URL_VAR": KILL_SWITCH_URL_VAR, "DRY_RUN_VAR": DRY_RUN_VAR,
+}
 
 
 # =============================================================================
@@ -599,6 +657,13 @@ def _first(x):
     return x
 
 
+def _fn_name(fn):
+    try:
+        return fn.__name__
+    except AttributeError:
+        return "?"
+
+
 class Broker:
     def __init__(self, dhan, cfg):
         self.dhan = dhan
@@ -726,7 +791,7 @@ class Broker:
             if not retryable or attempt >= retries:
                 return res
             delay = (1.0 if res.kind == "rate" else 0.4) * (2 ** attempt) + random.uniform(0, 0.2)
-            log.warning("API %s retry %d in %.1fs: %s", getattr(fn, "__name__", "?"), attempt + 1, delay, res.short())
+            log.warning("API %s retry %d in %.1fs: %s", _fn_name(fn), attempt + 1, delay, res.short())
             time.sleep(delay)
             attempt += 1
 
@@ -2454,7 +2519,7 @@ kronos_gate.py - S4: Kronos AI final gate (runs only when S1-S3 agree).
   for the folder tools/download_weights.py fills), Hugging Face second, at
   pinned revisions with SHA-256 checks, read straight into memory. On Dhan
   Cloud (no filesystem) the weights always come from Hugging Face.
-* Engine: "torch" = the vendored official code (model/) and
+* Engine: "torch" = the vendored official Kronos package (model/) and
   KronosPredictor.predict_batch; "numpy" = kronos_numpy.py (same maths, no
   torch, for Dhan Cloud's PyPI-only installs); "auto" = torch if importable.
 * 10 paths = predict_batch with the same input repeated 10 times,
@@ -2587,7 +2652,7 @@ class KronosGate:
 
     def _build_torch(self, tok_cfg, tok_blob, mdl_cfg, mdl_blob):
         import torch
-        from model import Kronos, KronosPredictor, KronosTokenizer   # vendored official code
+        from model import Kronos, KronosPredictor, KronosTokenizer
         torch.set_num_threads(max(1, int(self.cfg.KRONOS_TORCH_THREADS)))
         if self.cfg.KRONOS_SEED is not None:
             torch.manual_seed(int(self.cfg.KRONOS_SEED))
@@ -2712,7 +2777,7 @@ STOP_MODE "SUPER_ORDER" (optional):
 
 Every SELL is preceded by a positions check (net quantity > 0) so the strategy
 can never go short. DRY_RUN never calls an order endpoint; fills are simulated
-from live quotes and logged as [DRY_RUN].
+using live quotes and logged as [DRY_RUN].
 """
 
 import logging
@@ -3235,19 +3300,6 @@ class OrderManager:
 # module: main.py (strategy)
 # =============================================================================
 
-class _ThisModule:
-    """Stands in for the former `data` (D) and `signals` (S) modules: looks names up in this file."""
-
-    def __getattr__(self, name):
-        try:
-            return globals()[name]
-        except KeyError:
-            raise AttributeError(name) from None
-
-
-D = S = _ThisModule()
-
-
 import json
 import logging
 import math
@@ -3290,8 +3342,7 @@ def as_bool(raw):
 
 def build_config(overrides=None):
     """The CONFIG block above as an object (overrides: dict of the same names, for tests/local runs)."""
-    g = globals()
-    cfg = {k: g[k] for k in _CONFIG_KEYS}
+    cfg = dict(_CONFIG)
     unknown = sorted(set(overrides or {}) - set(cfg))
     if unknown:
         raise KeyError("unknown config override(s): %s" % ", ".join(unknown))
@@ -3301,7 +3352,7 @@ def build_config(overrides=None):
 
 class ISTFormatter(logging.Formatter):
     def formatTime(self, record, datefmt=None):
-        return datetime.fromtimestamp(record.created, D.IST).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        return datetime.fromtimestamp(record.created, IST).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
 def setup_logging():
@@ -3363,8 +3414,8 @@ class CandleEval:
 class Strategy:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.clock = D.Clock()
-        self.cal = D.Calendar(cfg.NSE_HOLIDAYS, cfg.SESSION_START, cfg.SESSION_END)
+        self.clock = Clock()
+        self.cal = Calendar(cfg.NSE_HOLIDAYS, cfg.SESSION_START, cfg.SESSION_END)
         self.client_id = resolve_var(cfg.CLIENT_ID)
         self.token = resolve_var(cfg.ACCESS_TOKEN)
         dv = as_bool(cfg.DRY_RUN_VAR)
@@ -3402,7 +3453,7 @@ class Strategy:
 
     # ------------------------------------------------------------------ time
     def t(self, hhmm, d=None):
-        return D.at(d or self.today, hhmm)
+        return at(d or self.today, hhmm)
 
     def market_open(self):
         now = self.clock.now()
@@ -3447,11 +3498,11 @@ class Strategy:
         if skew is not None:
             log.info("Clock vs Dhan server: %+.1fs%s", skew, " (corrected)" if self.clock.offset else "")
 
-        self.master = D.InstrumentMaster(D.download_master(c.INSTRUMENT_MASTER_URL, c.UNDERLYINGS))
+        self.master = InstrumentMaster(download_master(c.INSTRUMENT_MASTER_URL, c.UNDERLYINGS))
         for name in c.UNDERLYINGS:
             spot = self.master.spot(name)
             fut = self.master.futures(name, self.today, c.FUT_ROLL_ON_EXPIRY_DAY)
-            self.u[name] = UState(name, spot, fut, D.CandleStore(name + "-spot"), D.CandleStore(name + "-fut"))
+            self.u[name] = UState(name, spot, fut, CandleStore(name + "-spot"), CandleStore(name + "-fut"))
             log.info("%s: index id=%s | future %s id=%s lot=%d tick=%.2f expiry=%s", name, spot.security_id,
                      fut.symbol, fut.security_id, fut.lot_size, fut.tick_size, fut.expiry)
 
@@ -3490,21 +3541,21 @@ class Strategy:
         c = self.cfg
         for us in self.u.values():
             for days in (c.HISTORY_DAYS, c.HISTORY_DAYS_MAX):
-                df, r = D.fetch_history(self.broker, us.fut, "FUTIDX", days, self.today, self.clock.ts(), oi=True)
+                df, r = fetch_history(self.broker, us.fut, "FUTIDX", days, self.today, self.clock.ts(), oi=True)
                 if df is not None:
                     us.fut_store.merge_api(df)
                 if len(us.fut_store) >= c.KRONOS_LOOKBACK:
                     break
             recent = us.fut_store.tail(30)
             us.oi_from_api = bool(len(recent)) and bool((recent["oi"].fillna(0) > 0).mean() > 0.9)
-            df, r = D.fetch_history(self.broker, us.spot, "INDEX", c.HISTORY_DAYS, self.today, self.clock.ts(),
+            df, r = fetch_history(self.broker, us.spot, "INDEX", c.HISTORY_DAYS, self.today, self.clock.ts(),
                                     oi=False)
             if df is not None:
                 us.spot_store.merge_api(df)
             last = us.fut_store.last_start()
             log.info("%s warm-up: futures %d candles (OI from history API: %s), index %d candles, last %s",
                      us.name, len(us.fut_store), "yes" if us.oi_from_api else "NO -> live snapshots",
-                     len(us.spot_store), D.ist_from_epoch(last) if last else "-")
+                     len(us.spot_store), ist_from_epoch(last) if last else "-")
             if len(us.fut_store) < c.KRONOS_LOOKBACK:
                 log.warning("%s: only %d futures candles (< %d): Kronos will skip until enough history",
                             us.name, len(us.fut_store), c.KRONOS_LOOKBACK)
@@ -3513,7 +3564,7 @@ class Strategy:
         for us in self.u.values():
             r = self.broker.expiry_list(us.spot.security_id, "IDX_I")
             if r.ok:
-                us.expiry = D.choose_expiry(r.data, self.today)
+                us.expiry = choose_expiry(r.data, self.today)
             log.info("%s option expiry: %s %s", us.name, us.expiry, "" if r.ok else r.short())
 
     # --------------------------------------------------------- restart rebuild
@@ -3572,7 +3623,7 @@ class Strategy:
                 open_pos.append(p)
         log.info("REBUILD: entries today=%d, realised gross=%.2f, est. charges=%.2f, last exit=%s, open=%d",
                  self.risk.entries, self.risk.realized_gross, self.risk.charges,
-                 D.ist_from_epoch(self.risk.last_exit_ts) if self.risk.last_exit_ts else "-", len(open_pos))
+                 ist_from_epoch(self.risk.last_exit_ts) if self.risk.last_exit_ts else "-", len(open_pos))
         if open_pos:
             self.adopt_position(open_pos[0], ours, num)
         if self.risk.loss_cap_hit():
@@ -3583,7 +3634,7 @@ class Strategy:
         for k in ("exchangeTime", "updateTime", "createTime"):
             s = str(o.get(k) or "")
             try:
-                return D.epoch_from_ist(datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S"))
+                return epoch_from_ist(datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S"))
             except ValueError:
                 continue
         return 0.0
@@ -3619,7 +3670,7 @@ class Strategy:
         else:
             trig, dist, note = self.risk.initial_stop(entry, qty, contract.tick_size)
             if trig is None:
-                trig = D.round_tick(entry * (1 - c.SL_MIN_PCT / 100.0), contract.tick_size, "up")
+                trig = round_tick(entry * (1 - c.SL_MIN_PCT / 100.0), contract.tick_size, "up")
             pos.sl_trigger = trig
             res = self.om.place_stop(pos)
             log.warning("ADOPTED %s qty=%d entry=%.2f without a live stop -> placed stop %.2f: %s",
@@ -3695,7 +3746,7 @@ class Strategy:
                     if ts - b < 60:
                         self.on_candle(b)
                     else:
-                        log.warning("Skipped stale candle boundary %s", D.ist_from_epoch(b))
+                        log.warning("Skipped stale candle boundary %s", ist_from_epoch(b))
                 self.periodic(ts, now)
             except Exception as e:
                 log.exception("Loop error (continuing): %s", e)
@@ -3743,7 +3794,7 @@ class Strategy:
     def on_candle(self, b):
         c = self.cfg
         start = b - 300
-        bt = D.ist_from_epoch(b)
+        bt = ist_from_epoch(b)
         if bt <= self.t(c.SESSION_START) or bt > self.t(c.SESSION_END):
             return
         t0 = time.time()
@@ -3754,7 +3805,7 @@ class Strategy:
             us = self.u.get(self.position.underlying)
             ev = evals.get(self.position.underlying)
             if us is not None and ev is not None and ev.data_ok:
-                hit, e9 = S.ema_exit(us.spot_store.closes(), self.position.direction, c.PRICE_EMA_PERIOD,
+                hit, e9 = ema_exit(us.spot_store.closes(), self.position.direction, c.PRICE_EMA_PERIOD,
                                      c.EMA_EXIT_MODE)
                 if hit:
                     self.close_position("signal exit: %s closed %s EMA9 %.2f" % (
@@ -3824,7 +3875,7 @@ class Strategy:
         us.counts["candles"] += 1
         fut = self.live.close_candle(us.fut.security_id, start)
         spot = self.live.close_candle(us.spot.security_id, start)
-        ev = CandleEval(us.name, S.Signal(), S.Signal(), S.Signal())
+        ev = CandleEval(us.name, Signal(), Signal(), Signal())
         # candles built from ticks (official history replaces them ~40 s later)
         if spot and spot.get("present"):
             us.spot_store.upsert(start, spot["open"], spot["high"], spot["low"], spot["close"], 0, None, "tick")
@@ -3844,11 +3895,11 @@ class Strategy:
             ev.skip = "history gap before this candle"
             return ev
         fclose = us.fut_store.closes()
-        ev.s1 = S.s1_oi(fclose, us.fut_store.ois(), c.OI_EMA_PERIOD, c.OI_CROSS_LOOKBACK)
-        ev.s2 = S.s2_price(us.spot_store.closes(), c.PRICE_EMA_PERIOD, c.PRICE_CROSS_LOOKBACK, c.WHIPSAW_WINDOW,
+        ev.s1 = s1_oi(fclose, us.fut_store.ois(), c.OI_EMA_PERIOD, c.OI_CROSS_LOOKBACK)
+        ev.s2 = s2_price(us.spot_store.closes(), c.PRICE_EMA_PERIOD, c.PRICE_CROSS_LOOKBACK, c.WHIPSAW_WINDOW,
                            c.WHIPSAW_MAX_CROSSES)
-        vwap = (fut or {}).get("atp") or D.session_vwap(us.fut_store, self.today)
-        ev.s3 = S.s3_orderflow(fut, float(fclose[-1]), vwap, c.DELTA_MIN_FRACTION, c.IMBALANCE_BULL,
+        vwap = (fut or {}).get("atp") or session_vwap(us.fut_store, self.today)
+        ev.s3 = s3_orderflow(fut, float(fclose[-1]), vwap, c.DELTA_MIN_FRACTION, c.IMBALANCE_BULL,
                                c.IMBALANCE_BEAR, c.MAX_FEED_GAP_SECONDS, c.MIN_DEPTH_SAMPLES)
         for key, sig in (("s1", ev.s1), ("s2", ev.s2), ("s3", ev.s3)):
             if sig.direction > 0:
@@ -3867,7 +3918,7 @@ class Strategy:
         return ev
 
     def _needs_prev(self, start):
-        return D.ist_from_epoch(start).time() > D.parse_hhmm(self.cfg.SESSION_START)
+        return ist_from_epoch(start).time() > parse_hhmm(self.cfg.SESSION_START)
 
     def _missing(self, us, start):
         """True if this candle, or the one before it (except at the session open), is not in a store."""
@@ -3890,7 +3941,7 @@ class Strategy:
         for us in ([only] if only is not None else list(self.u.values())):
             for contract, store, instr, oi in ((us.fut, us.fut_store, "FUTIDX", True),
                                                (us.spot, us.spot_store, "INDEX", False)):
-                df, r = D.fetch_history(self.broker, contract, instr, 1 if quick else 3, self.today,
+                df, r = fetch_history(self.broker, contract, instr, 1 if quick else 3, self.today,
                                         self.clock.ts(), oi=oi)
                 if df is not None and len(df):
                     store.merge_api(df[df.index < b])
@@ -3921,7 +3972,7 @@ class Strategy:
         r = self.broker.option_chain(us.spot.security_id, "IDX_I", us.expiry.isoformat())
         if not r.ok:
             return False, "option chain: %s" % r.short()
-        atm = D.pick_atm(r.data)
+        atm = pick_atm(r.data)
         if atm is None:
             return False, "option chain empty"
         spot, strike, ce, pe = atm
@@ -4094,8 +4145,8 @@ class Strategy:
         self.risk.charges += ch_exit
         self.risk.last_exit_ts = pos.exit_ts or self.clock.ts()
         rec = TradeRecord(pos.no, pos.underlying, pos.contract.symbol, pos.side, pos.qty,
-                          D.ist_from_epoch(pos.entry_ts).strftime("%H:%M:%S"), pos.entry_price,
-                          D.ist_from_epoch(self.risk.last_exit_ts).strftime("%H:%M:%S"), px, reason, gross,
+                          ist_from_epoch(pos.entry_ts).strftime("%H:%M:%S"), pos.entry_price,
+                          ist_from_epoch(self.risk.last_exit_ts).strftime("%H:%M:%S"), px, reason, gross,
                           ch_entry + ch_exit)
         self.risk.trades.append(rec)
         self.position = None

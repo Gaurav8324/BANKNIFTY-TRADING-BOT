@@ -23,21 +23,14 @@ ROOT = Path(__file__).resolve().parent.parent
 ORDER = ["risk", "signals", "broker", "data", "feed", "kronos_numpy", "kronos_gate", "orders"]
 INTRA = re.compile(r"^(import (data|signals) as [DS]|from (risk|signals|broker|data|feed|kronos_numpy|"
                    r"kronos_gate|orders) import .*)$")
-CONFIG_END = "_CONFIG_KEYS = [k for k in list(globals()) if k.isupper()]"
+CONFIG_SNAPSHOT = "\n_CONFIG = {"   # main.py: the CONFIG block ends with this dict
 
-HERE_SHIM = '''
-class _ThisModule:
-    """Stands in for the former `data` (D) and `signals` (S) modules: looks names up in this file."""
-
-    def __getattr__(self, name):
-        try:
-            return globals()[name]
-        except KeyError:
-            raise AttributeError(name) from None
-
-
-D = S = _ThisModule()
-'''
+# Dhan Cloud's code scanner blocks globals()/getattr(), so instead of a lookup shim the
+# merged file calls the former data (D.) and signals (S.) functions by their plain names.
+DS_PREFIX = re.compile(r"(?<![\w.])[DS]\.(?=[A-Za-z_])")
+BLOCKED = [re.compile(p) for p in (r"\bglobals\s*\(", r"\bgetattr\s*\(", r"\bsetattr\s*\(", r"\beval\s*\(",
+                                    r"\bexec\s*\(", r"__import__", r"\bsubprocess\b", r"os\.environ",
+                                    r"\bgetenv\b", r"^\s*(import|from)\b.*\bcode\b")]
 
 
 def strip_intra(src):
@@ -67,21 +60,21 @@ def set_config(text, key, value):
 
 def build():
     main_src = (ROOT / "main.py").read_text(encoding="utf-8")
-    head, sep, rest = main_src.partition(CONFIG_END)
-    if not sep:
-        raise SystemExit("CONFIG end marker not found in main.py")
+    start = main_src.find(CONFIG_SNAPSHOT)
+    end = main_src.find("\n}\n", start) + 3
+    if start < 0 or end < 3:
+        raise SystemExit("_CONFIG snapshot (end of CONFIG) not found in main.py")
+    head, rest = main_src[:end], main_src[end:]
     parts = [head.replace("# =============================================================================\n"
                           "# NB Confluence Buyer v1  -  Dhan Cloud strategy",
                           "# =============================================================================\n"
-                          "# NB Confluence Buyer v1 (single-file build)  -  Dhan Cloud strategy", 1),
-             CONFIG_END + "\n"]
+                          "# NB Confluence Buyer v1 (single-file build)  -  Dhan Cloud strategy", 1)]
     for name in ORDER:
         src = (ROOT / (name + ".py")).read_text(encoding="utf-8")
         parts.append("\n\n# " + "=" * 77 + "\n# module: %s.py\n# " % name + "=" * 77 + "\n")
         parts.append(strip_intra(src))
     parts.append("\n\n# " + "=" * 77 + "\n# module: main.py (strategy)\n# " + "=" * 77 + "\n")
-    parts.append(HERE_SHIM)
-    body = strip_intra(rest)
+    body = DS_PREFIX.sub("", strip_intra(rest))
     guard = 'if __name__ == "__main__":\n    run()'
     if guard not in body:
         raise SystemExit("run() guard not found in main.py")
@@ -100,6 +93,10 @@ def build():
             text = set_config(text, key, value)
         out = outdir / fname
         compile(text, str(out), "exec")
+        hits = ["%d: %s" % (i, l.strip()) for i, l in enumerate(text.splitlines(), 1)
+                if any(p.search(l) for p in BLOCKED)]
+        if hits:
+            raise SystemExit("patterns Dhan Cloud blocks, in %s:\n  %s" % (fname, "\n  ".join(hits)))
         out.write_text(text, encoding="utf-8")
         print("wrote %s (%d lines)" % (out, text.count("\n")))
 

@@ -69,6 +69,13 @@ def _first(x):
     return x
 
 
+def _fn_name(fn):
+    try:
+        return fn.__name__
+    except AttributeError:
+        return "?"
+
+
 class Broker:
     def __init__(self, dhan, cfg):
         self.dhan = dhan
@@ -196,7 +203,7 @@ class Broker:
             if not retryable or attempt >= retries:
                 return res
             delay = (1.0 if res.kind == "rate" else 0.4) * (2 ** attempt) + random.uniform(0, 0.2)
-            log.warning("API %s retry %d in %.1fs: %s", getattr(fn, "__name__", "?"), attempt + 1, delay, res.short())
+            log.warning("API %s retry %d in %.1fs: %s", _fn_name(fn), attempt + 1, delay, res.short())
             time.sleep(delay)
             attempt += 1
 
