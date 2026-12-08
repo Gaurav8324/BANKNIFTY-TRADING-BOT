@@ -1,0 +1,4231 @@
+# =============================================================================
+# NB Confluence Buyer v1 (single-file build)  -  Dhan Cloud strategy (Python 3.11, DhanHQ v2, dhanhq SDK)
+#
+# Buys 1 lot of the ATM CE (bullish) or ATM PE (bearish) on NIFTY / BANKNIFTY when
+# four signals agree on the same closed 5-minute candle:
+#   S1 futures OI buildup  S2 index close vs EMA9  S3 futures order flow  S4 Kronos AI
+# Never sells options short. See README.md for setup, schedule and assumptions.
+# =============================================================================
+
+# ============================== CONFIG (edit here) ===========================
+# Flat assignments only (safe to edit in the Dhan Cloud browser editor).
+
+# --- run mode -----------------------------------------------------------------
+DRY_RUN = False                    # True: log simulated fills, never send orders
+TAG_PREFIX = "NBCB1"               # correlationId prefix of every order we place
+
+# --- strategy variant -------------------------------------------------------------
+STRATEGY_NAME = "NB Confluence Buyer v1"
+SIGNALS = ["S1", "S2", "S3", "S4"]  # entry signals that must agree on the same candle:
+                                    #   S1 futures OI, S2 index vs EMA9, S3 order flow, S4 Kronos.
+                                    #   With S4 alone, Kronos picks the direction by itself.
+EMA_EXIT_MODE = "close"            # exit when index closes against EMA9: close | cross | off
+
+# --- instruments ----------------------------------------------------------------
+UNDERLYINGS = ["NIFTY", "BANKNIFTY"]   # SYMBOL_NAME in Dhan's instrument master
+TIE_BREAK_ORDER = ["NIFTY", "BANKNIFTY"]  # equal Kronos agreement -> first wins
+LOTS = 1
+FUT_ROLL_ON_EXPIRY_DAY = True      # on the monthly expiry day use next month's future
+INSTRUMENT_MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master-detailed.csv"
+
+# --- session & timing (IST) -----------------------------------------------------
+SESSION_START = "09:15"
+SESSION_END = "15:30"
+ENTRY_START = "09:30"              # new entries allowed from (candle close time)
+ENTRY_END = "14:30"                # ... until (inclusive)
+SQUARE_OFF_TIME = "15:15"
+EOD_SUMMARY_TIME = "15:20"         # print the EOD report, then stop if flat
+EVAL_DELAY_SECONDS = 1.5           # evaluate this long after each 5-min boundary (< 5 s)
+RECONCILE_DELAY_SECONDS = 40       # refresh candles from the history API after each close
+HISTORY_DAYS = 12                  # calendar days of warm-up history (>= 400 candles needed)
+HISTORY_DAYS_MAX = 30
+NO_DATA_CLOSED_AFTER = "09:25"     # no futures ticks and no candles by then -> market closed
+NSE_HOLIDAYS = [
+    "2026-01-15", "2026-01-26", "2026-03-03", "2026-03-26", "2026-03-31", "2026-04-03",
+    "2026-04-14", "2026-05-01", "2026-05-28", "2026-06-26", "2026-09-14", "2026-10-02",
+    "2026-10-20", "2026-11-10", "2026-11-24", "2026-12-25",
+]                                  # verify against NSE's circular; add 2027 when published
+
+# --- S1: futures open interest ----------------------------------------------------
+OI_EMA_PERIOD = 9
+OI_CROSS_LOOKBACK = 3
+
+# --- S2: index price ---------------------------------------------------------------
+PRICE_EMA_PERIOD = 9
+PRICE_CROSS_LOOKBACK = 3
+WHIPSAW_WINDOW = 6
+WHIPSAW_MAX_CROSSES = 2
+
+# --- S3: futures order flow -----------------------------------------------------------
+DELTA_MIN_FRACTION = 0.10          # |delta| >= 10% of candle volume
+IMBALANCE_BULL = 1.2               # bid/ask depth ratio >= 1.2 bullish
+IMBALANCE_BEAR = 0.83              # <= 0.83 bearish
+DEPTH_SOURCE = "auto"              # auto (20-level if streaming, else 5-level) | 20 | 5 | totals
+DEPTH_IMBALANCE_METHOD = "ratio_of_means"   # or "mean_of_ratios"
+DEPTH_SAMPLE_SECONDS = 1.0
+MIN_DEPTH_SAMPLES = 60             # of ~300 per candle
+MAX_FEED_GAP_SECONDS = 20          # order flow invalid if the futures feed was silent longer
+USE_20_LEVEL_DEPTH = True
+DEPTH20_MAX_FAILURES = 3
+
+# --- S4: Kronos ----------------------------------------------------------------------
+KRONOS_ENGINE = "auto"             # auto (torch if installed, else numpy) | torch | numpy
+KRONOS_WEIGHTS_DIR = "weights"     # ./weights first (local runs), Hugging Face second
+KRONOS_MODEL_REPO = "NeoQuasar/Kronos-small"
+KRONOS_MODEL_REVISION = "901c26c1332695a2a8f243eb2f37243a37bea320"
+KRONOS_MODEL_SHA256 = "b082dfcbd8e8c142a725c8bbb99781802f38fec81210e13479effb32b3c3e020"
+KRONOS_TOKENIZER_REPO = "NeoQuasar/Kronos-Tokenizer-base"
+KRONOS_TOKENIZER_REVISION = "0e0117387f39004a9016484a186a908917e22426"
+KRONOS_TOKENIZER_SHA256 = "59d85f6af76a2c3b8240ea06cb21db4213b4eeca053f246b23e29cf832fc6bee"
+KRONOS_LOOKBACK = 400
+KRONOS_PRED_LEN = 3
+KRONOS_PATHS = 10
+KRONOS_SAMPLE_COUNT = 1
+KRONOS_T = 1.0
+KRONOS_TOP_P = 0.9
+KRONOS_TOP_K = 0
+KRONOS_MAX_CONTEXT = 512
+KRONOS_CLIP = 5
+KRONOS_MIN_AGREE = 7               # of KRONOS_PATHS
+KRONOS_MIN_MEDIAN_MOVE_PCT = 0.10
+KRONOS_TIMEOUT_SECONDS = 60
+KRONOS_ERROR_DISABLES_DAY = True
+KRONOS_TORCH_THREADS = 1
+KRONOS_SEED = None
+
+# --- risk ------------------------------------------------------------------------------
+MAX_OPEN_POSITIONS = 1
+MAX_ENTRIES_PER_DAY = 2
+COOLDOWN_CANDLES_AFTER_EXIT = 1
+DAILY_LOSS_CAP = 2000.0            # Rs: realised + open MTM + estimated charges
+MAX_SPREAD_PCT = 1.0               # option (ask-bid) <= 1% of LTP
+FUNDS_BUFFER_PCT = 5.0
+
+# --- orders & stops ----------------------------------------------------------------------
+ENTRY_FILL_TIMEOUT_SECONDS = 10
+STOP_MODE = "SL_LIMIT"             # SL_LIMIT (exchange stop-limit order) | SUPER_ORDER
+SL_PCT = 25.0                      # initial SL = min(25% of premium, budget/qty)
+SL_MIN_PCT = 10.0                  # skip if that SL is tighter than 10% of premium
+BREAKEVEN_TRIGGER_PCT = 20.0
+TRAIL_START_PCT = 30.0
+TRAIL_GAP_PCT = 15.0
+TRAIL_STEP_PCT = 1.0               # modify only when SL rises >= 1% of entry premium
+SL_LIMIT_BUFFER_PCT = 5.0          # stop-limit price this far below the trigger
+SL_LIMIT_BUFFER_MIN_TICKS = 2
+MIN_MODIFY_INTERVAL_SECONDS = 2.0
+STOP_POLL_SECONDS = 2.0
+POSITION_RECONCILE_SECONDS = 30
+STOP_TRIGGER_GRACE_SECONDS = 3.0  # triggered stop-limit not filled after this -> chase the bid
+EXIT_CHASE_SECONDS = 2.0
+EXIT_MAX_ATTEMPTS = 8
+SUPER_ORDER_TARGET_PCT = 300.0     # far target (no fixed target is wanted)
+
+# --- charges (estimates; Rs and %) ----------------------------------------------------------
+BROKERAGE_PER_ORDER = 20.0
+STT_SELL_PCT = 0.15                # options, on sell premium
+TXN_PCT = 0.03503                  # NSE options transaction charge
+SEBI_PCT = 0.0001
+STAMP_BUY_PCT = 0.003
+IPFT_PCT = 0.0005
+GST_PCT = 18.0
+
+# --- API & infrastructure ---------------------------------------------------------------------
+HTTP_TIMEOUT_SECONDS = 8
+ORDER_RATE_PER_SEC = 8             # Dhan: 10/s
+DATA_RATE_PER_SEC = 4              # Dhan: 5/s
+NON_TRADING_RATE_PER_SEC = 15      # Dhan: 20/s
+QUOTE_MIN_INTERVAL_SECONDS = 1.05  # Dhan: 1/s
+OPTION_CHAIN_MIN_INTERVAL_SECONDS = 3.1   # Dhan: 1 per 3 s
+WS_STALE_SECONDS = 20
+LOOP_SLEEP_SECONDS = 0.25
+CHECK_DHAN_KILL_SWITCH = True      # also respect the account kill switch in Dhan's web/app
+KILL_SWITCH_REFRESH_LEAD_SECONDS = 15   # kill switches are refreshed this long before each candle close
+USE_BROKER_PNL_EXIT_BACKSTOP = False   # account-wide Dhan P&L exit at -DAILY_LOSS_CAP (off: affects all trades)
+
+# --- Dhan Cloud variables (substituted when the run starts; never hardcode secrets) -------
+CLIENT_ID = "{{CLIENT_ID}}"
+ACCESS_TOKEN = "{{ACCESS_TOKEN}}"
+TRADING_ENABLED_VAR = "{{TRADING_ENABLED}}"     # Global Variable: "true" / "false"
+KILL_SWITCH_URL_VAR = "{{KILL_SWITCH_URL}}"     # optional live kill switch (see README)
+DRY_RUN_VAR = "{{DRY_RUN}}"                     # optional: "true" overrides DRY_RUN above
+# ============================ END OF CONFIG ==================================
+_CONFIG_KEYS = [k for k in list(globals()) if k.isupper()]
+
+
+# =============================================================================
+# module: risk.py
+# =============================================================================
+"""
+risk.py - daily limits, loss cap, charge estimates and stop-loss arithmetic.
+
+Stop rules (all prices are option premiums):
+  initial SL distance = min(SL_PCT% of entry, remaining daily loss budget / qty);
+                        skip the trade if that is tighter than SL_MIN_PCT% of entry.
+  at +BREAKEVEN_TRIGGER_PCT%: SL -> entry (only ever moves up).
+  above +TRAIL_START_PCT%: SL = highest premium seen * (1 - TRAIL_GAP_PCT%),
+                        modified only when it rises by >= TRAIL_STEP_PCT% of entry.
+"""
+
+import logging
+import math
+from dataclasses import dataclass, field
+
+log = logging.getLogger("nbcb.risk")
+
+
+def round_tick(price, tick, mode="nearest"):
+    if tick <= 0:
+        return round(price, 2)
+    q = price / tick
+    if mode == "up":
+        n = math.ceil(q - 1e-9)
+    elif mode == "down":
+        n = math.floor(q + 1e-9)
+    else:
+        n = round(q)
+    return round(n * tick, 2)
+
+
+class ChargeModel:
+    """Estimated statutory + broker charges for NSE index options (all rates configurable)."""
+
+    def __init__(self, cfg):
+        self.brokerage = float(cfg.BROKERAGE_PER_ORDER)
+        self.stt_sell = float(cfg.STT_SELL_PCT) / 100.0
+        self.txn = float(cfg.TXN_PCT) / 100.0
+        self.sebi = float(cfg.SEBI_PCT) / 100.0
+        self.stamp_buy = float(cfg.STAMP_BUY_PCT) / 100.0
+        self.ipft = float(cfg.IPFT_PCT) / 100.0
+        self.gst = float(cfg.GST_PCT) / 100.0
+
+    def order(self, side, turnover):
+        """Charges for one executed order of `turnover` rupees (premium x qty)."""
+        if turnover <= 0:
+            return 0.0
+        brk = self.brokerage
+        txn = turnover * self.txn
+        sebi = turnover * self.sebi
+        ipft = turnover * self.ipft
+        stt = turnover * self.stt_sell if side == "SELL" else 0.0
+        stamp = turnover * self.stamp_buy if side == "BUY" else 0.0
+        gst = (brk + txn + sebi + ipft) * self.gst
+        return brk + txn + sebi + ipft + stt + stamp + gst
+
+    def round_trip(self, buy_turnover, sell_turnover):
+        return self.order("BUY", buy_turnover) + self.order("SELL", sell_turnover)
+
+
+@dataclass
+class TradeRecord:
+    no: int
+    underlying: str
+    symbol: str
+    side: str
+    qty: int
+    entry_time: str
+    entry_price: float
+    exit_time: str = ""
+    exit_price: float = 0.0
+    exit_reason: str = ""
+    gross: float = 0.0
+    charges: float = 0.0
+
+    @property
+    def net(self):
+        return self.gross - self.charges
+
+
+@dataclass
+class DayRisk:
+    cfg: object
+    charges_model: ChargeModel
+    entries: int = 0
+    realized_gross: float = 0.0
+    charges: float = 0.0
+    last_exit_ts: float = 0.0
+    halted: bool = False
+    halt_reason: str = ""
+    trades: list = field(default_factory=list)
+
+    # ----------------------------------------------------------------- P&L
+    def realized_net(self):
+        return self.realized_gross - self.charges
+
+    def total_pnl(self, open_mtm=0.0, open_exit_charges=0.0):
+        return self.realized_net() + open_mtm - open_exit_charges
+
+    def remaining_budget(self):
+        """Loss we may still take today before the cap (never negative)."""
+        return max(0.0, float(self.cfg.DAILY_LOSS_CAP) + self.realized_net())
+
+    def loss_cap_hit(self, open_mtm=0.0, open_exit_charges=0.0):
+        return self.total_pnl(open_mtm, open_exit_charges) <= -float(self.cfg.DAILY_LOSS_CAP)
+
+    def halt(self, reason):
+        if not self.halted:
+            self.halted = True
+            self.halt_reason = reason
+            log.warning("ENTRIES HALTED for the day: %s", reason)
+
+    # -------------------------------------------------------------- gating
+    def entry_block_reason(self, boundary_ts, now_hhmm, open_positions):
+        c = self.cfg
+        if self.halted:
+            return "halted: %s" % self.halt_reason
+        if now_hhmm < c.ENTRY_START or now_hhmm > c.ENTRY_END:
+            return "outside entry window %s-%s" % (c.ENTRY_START, c.ENTRY_END)
+        if open_positions >= int(c.MAX_OPEN_POSITIONS):
+            return "max open positions (%d)" % c.MAX_OPEN_POSITIONS
+        if self.entries >= int(c.MAX_ENTRIES_PER_DAY):
+            return "max entries per day (%d) reached" % c.MAX_ENTRIES_PER_DAY
+        if self.last_exit_ts:
+            # the evaluated candle [boundary-5m, boundary) must be the N-th full candle
+            # that started at or after the exit (N = COOLDOWN_CANDLES_AFTER_EXIT)
+            need = max(1, int(c.COOLDOWN_CANDLES_AFTER_EXIT))
+            first_ok_start = (math.ceil(self.last_exit_ts / 300.0 - 1e-9) + need - 1) * 300
+            if boundary_ts - 300 < first_ok_start:
+                return "cooldown: waiting %d full candle(s) after exit" % need
+        if self.loss_cap_hit():
+            return "daily loss cap reached"
+        return ""
+
+    # --------------------------------------------------------------- stops
+    def initial_stop(self, entry, qty, tick, est_round_trip_charges=0.0):
+        """Returns (trigger, distance, note) or (None, distance, reason-to-skip)."""
+        c = self.cfg
+        budget = self.remaining_budget() - est_round_trip_charges
+        pct_dist = entry * float(c.SL_PCT) / 100.0
+        budget_dist = budget / qty if qty > 0 else 0.0
+        dist = min(pct_dist, budget_dist)
+        if dist < entry * float(c.SL_MIN_PCT) / 100.0:
+            return None, dist, ("SL %.2f (%.1f%%) tighter than %.0f%% of premium (budget Rs %.0f)"
+                                % (dist, 100.0 * dist / entry if entry else 0, c.SL_MIN_PCT, budget))
+        trigger = round_tick(entry - dist, tick, "up")       # rounding up = slightly tighter stop
+        if trigger <= tick or trigger >= entry:
+            return None, dist, "SL price invalid (%.2f)" % trigger
+        src = "25%" if pct_dist <= budget_dist else "budget"
+        return trigger, dist, "SL %.2f (%s, dist %.2f = %.1f%%)" % (trigger, src, dist, 100.0 * dist / entry)
+
+
+def trailing_stop(entry, high_water, ltp, current_sl, be_done, cfg, tick):
+    """New SL trigger (or None if unchanged) plus updated breakeven flag and a note."""
+    new_sl = None
+    note = ""
+    if not be_done and ltp >= entry * (1 + float(cfg.BREAKEVEN_TRIGGER_PCT) / 100.0):
+        be = round_tick(entry, tick, "up")
+        be_done = True
+        if be > current_sl:
+            new_sl = be
+            note = "breakeven at +%.0f%%" % cfg.BREAKEVEN_TRIGGER_PCT
+    if ltp > entry * (1 + float(cfg.TRAIL_START_PCT) / 100.0) or \
+            high_water > entry * (1 + float(cfg.TRAIL_START_PCT) / 100.0):
+        cand = round_tick(high_water * (1 - float(cfg.TRAIL_GAP_PCT) / 100.0), tick, "down")
+        base = new_sl if new_sl is not None else current_sl
+        if cand >= base + entry * float(cfg.TRAIL_STEP_PCT) / 100.0 - 1e-9:
+            new_sl = cand
+            note = "trail %.0f%% below high %.2f" % (cfg.TRAIL_GAP_PCT, high_water)
+    return new_sl, be_done, note
+
+
+def stop_limit_price(trigger, tick, cfg):
+    """Limit price for a SELL stop-loss-limit order, a buffer below the trigger."""
+    buf = max(trigger * float(cfg.SL_LIMIT_BUFFER_PCT) / 100.0, tick * int(cfg.SL_LIMIT_BUFFER_MIN_TICKS))
+    return max(tick, round_tick(trigger - buf, tick, "down"))
+
+
+# =============================================================================
+# module: signals.py
+# =============================================================================
+"""
+signals.py - S1 (OI), S2 (price/EMA9), S3 (order flow) and the EMA9 exit rule.
+
+Pure functions over closed-candle arrays (oldest first, last element = the
+candle that just closed). Each returns a Signal: direction +1 bullish, -1
+bearish, 0 none, plus a reason and the values that went into it (for logs).
+"""
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+
+@dataclass
+class Signal:
+    direction: int = 0
+    reason: str = ""
+    values: dict = field(default_factory=dict)
+
+
+def ema(values, period):
+    """EMA with alpha = 2/(period+1), seeded with the first value (pandas ewm adjust=False)."""
+    x = np.asarray(values, dtype=float)
+    out = np.empty_like(x)
+    if x.size == 0:
+        return out
+    a = 2.0 / (period + 1.0)
+    out[0] = x[0]
+    for i in range(1, x.size):
+        out[i] = a * x[i] + (1.0 - a) * out[i - 1]
+    return out
+
+
+def _cross_up(a, b, t):
+    return a[t] > b[t] and a[t - 1] <= b[t - 1]
+
+
+def _cross_down(a, b, t):
+    return a[t] < b[t] and a[t - 1] >= b[t - 1]
+
+
+def bars_since_cross(a, b, lookback, up=True):
+    """0 if the cross happened on the last candle, 1 one candle earlier, ...; None if not within lookback."""
+    n = len(a)
+    for k in range(min(lookback, n - 1)):
+        t = n - 1 - k
+        if (_cross_up if up else _cross_down)(a, b, t):
+            return k
+    return None
+
+
+def count_crosses(a, b, window):
+    """EMA crossings (either way) in transitions ending on the last `window` candles."""
+    s = np.sign(np.asarray(a, dtype=float) - np.asarray(b, dtype=float))
+    for i in range(1, len(s)):          # treat 'touching' as keeping the previous side
+        if s[i] == 0:
+            s[i] = s[i - 1]
+    n = len(s)
+    c = 0
+    for t in range(max(1, n - window), n):
+        if s[t] != 0 and s[t - 1] != 0 and s[t] != s[t - 1]:
+            c += 1
+    return c
+
+
+# --------------------------------------------------------------------------- #
+# S1 - futures open interest
+# --------------------------------------------------------------------------- #
+def s1_oi(fut_close, oi, period=9, lookback=3):
+    c = np.asarray(fut_close, dtype=float)
+    o = np.asarray(oi, dtype=float)
+    need = period + lookback + 1
+    if len(o) < need or len(c) < 2:
+        return Signal(0, "S1 warm-up: %d/%d OI candles" % (len(o), need), {})
+    bad = np.flatnonzero(~(np.isfinite(o) & (o > 0)))
+    if bad.size:
+        if bad[-1] == len(o) - 1:
+            return Signal(0, "S1 OI missing on this candle", {})
+        # Older candles without OI (e.g. the history API returned none): run the EMA over the
+        # unbroken stretch of candles that have it, so a gap never poisons the average.
+        o = o[bad[-1] + 1:]
+        if len(o) < need:
+            return Signal(0, "S1 OI missing in recent candles (%d/%d with OI)" % (len(o), need), {})
+    e = ema(o, period)
+    v = {"oi": o[-1], "oi_ema": e[-1], "d_oi": o[-1] - o[-2], "fut_close": c[-1], "d_fut": c[-1] - c[-2]}
+    if not o[-1] > e[-1]:
+        return Signal(0, "OI below EMA9", v)
+    k = bars_since_cross(o, e, lookback, up=True)
+    v["oi_cross_ago"] = k
+    if k is None:
+        return Signal(0, "OI above EMA9 but no cross in last %d" % lookback, v)
+    if not o[-1] > o[-2]:
+        return Signal(0, "OI not rising on this candle", v)
+    if c[-1] > c[-2]:
+        return Signal(1, "long buildup", v)
+    if c[-1] < c[-2]:
+        return Signal(-1, "short buildup", v)
+    return Signal(0, "futures close unchanged", v)
+
+
+# --------------------------------------------------------------------------- #
+# S2 - index price vs EMA9
+# --------------------------------------------------------------------------- #
+def s2_price(close, period=9, lookback=3, whipsaw_window=6, whipsaw_max=2):
+    c = np.asarray(close, dtype=float)
+    need = period + whipsaw_window + 1
+    if len(c) < need:
+        return Signal(0, "S2 warm-up: %d/%d candles" % (len(c), need), {})
+    e = ema(c, period)
+    crosses = count_crosses(c, e, whipsaw_window)
+    v = {"close": c[-1], "ema9": e[-1], "crosses6": crosses}
+    if crosses > whipsaw_max:
+        return Signal(0, "whipsaw: %d EMA9 crosses in last %d" % (crosses, whipsaw_window), v)
+    if c[-1] > e[-1]:
+        k = bars_since_cross(c, e, lookback, up=True)
+        v["px_cross_ago"] = k
+        if k is not None:
+            return Signal(1, "close crossed above EMA9 %d bar(s) ago" % k, v)
+        return Signal(0, "above EMA9, no fresh cross", v)
+    if c[-1] < e[-1]:
+        k = bars_since_cross(c, e, lookback, up=False)
+        v["px_cross_ago"] = k
+        if k is not None:
+            return Signal(-1, "close crossed below EMA9 %d bar(s) ago" % k, v)
+        return Signal(0, "below EMA9, no fresh cross", v)
+    return Signal(0, "close equals EMA9", v)
+
+
+def ema_exit(close, direction, period=9, mode="close"):
+    """True when the index closed back across EMA9 against a position of `direction`.
+
+    mode "close": the close is on the wrong side of EMA9 (default).
+    mode "cross": only a fresh cross against the position on this candle.
+    mode "off":   never.
+    """
+    c = np.asarray(close, dtype=float)
+    if len(c) < 2 or str(mode).lower() == "off":
+        return False, float("nan")
+    e = ema(c, period)
+    if str(mode).lower() == "cross":
+        if direction > 0:
+            return bool(c[-1] < e[-1] and c[-2] >= e[-2]), float(e[-1])
+        return bool(c[-1] > e[-1] and c[-2] <= e[-2]), float(e[-1])
+    if direction > 0:
+        return bool(c[-1] < e[-1]), float(e[-1])
+    return bool(c[-1] > e[-1]), float(e[-1])
+
+
+# --------------------------------------------------------------------------- #
+# S3 - order flow on the futures candle
+# --------------------------------------------------------------------------- #
+def s3_orderflow(flow, fut_close, vwap, delta_min_frac=0.10, imb_bull=1.2, imb_bear=0.83, max_gap=20.0,
+                 min_depth_samples=60):
+    v = {"delta": None, "volume": None, "imbalance": None, "vwap": vwap, "fut_close": fut_close}
+    if not flow or not flow.get("present"):
+        return Signal(0, "no futures trades/ticks in candle", v)
+    vol = float(flow.get("volume") or 0.0)
+    delta = float(flow.get("delta") or 0.0)
+    imb = flow.get("imbalance")
+    v.update({"delta": delta, "volume": vol, "imbalance": imb, "depth_src": flow.get("depth_src"),
+              "depth_samples": flow.get("depth_samples"), "max_gap": flow.get("max_gap")})
+    if not flow.get("complete"):
+        return Signal(0, "partial candle (feed started/reconnected mid-candle)", v)
+    if flow.get("max_gap", 0) > max_gap:
+        return Signal(0, "feed gap %.0fs in candle" % flow.get("max_gap", 0), v)
+    if (flow.get("depth_samples") or 0) < min_depth_samples:
+        return Signal(0, "too few depth samples (%s)" % flow.get("depth_samples"), v)
+    if vol <= 0:
+        return Signal(0, "zero futures volume", v)
+    frac = abs(delta) / vol
+    d_dir = 0
+    if frac >= delta_min_frac:
+        d_dir = 1 if delta > 0 else -1 if delta < 0 else 0
+    i_dir = 0
+    if imb is not None and not (isinstance(imb, float) and math.isnan(imb)):
+        if imb >= imb_bull:
+            i_dir = 1
+        elif imb <= imb_bear:
+            i_dir = -1
+    w_dir = 0
+    if vwap is not None and not (isinstance(vwap, float) and math.isnan(vwap)) and fut_close is not None:
+        w_dir = 1 if fut_close > vwap else -1 if fut_close < vwap else 0
+    v.update({"delta_frac": frac, "d_dir": d_dir, "i_dir": i_dir, "w_dir": w_dir})
+    if d_dir != 0 and d_dir == i_dir == w_dir:
+        return Signal(d_dir, "delta, depth and VWAP agree", v)
+    return Signal(0, "order flow mixed (delta %+d, depth %+d, vwap %+d)" % (d_dir, i_dir, w_dir), v)
+
+
+# =============================================================================
+# module: broker.py
+# =============================================================================
+"""
+broker.py - rate-limited, retrying wrapper around the official `dhanhq` SDK.
+
+* Every REST call goes through the SDK (dhanhq 2.3.x). The SDK's HTTP parser is
+  wrapped so failures keep their HTTP status and error body.
+* Per-category token buckets keep us under Dhan's limits:
+  Order APIs 10/s, Data APIs 5/s, Market Quote 1/s, Option Chain 1 per 3 s,
+  Non-trading APIs 20/s (we run a little below each).
+* Idempotent calls (reads, cancel, modify) retry with backoff on rate-limit and
+  transient errors. Order *placement* is never blindly retried: after an
+  unclear failure the caller looks the order up by its correlation id first.
+"""
+
+import logging
+import random
+import threading
+import time
+from dataclasses import dataclass
+
+log = logging.getLogger("nbcb.broker")
+
+AUTH_CODES = {"DH-901", "DH-902", "807", "808", "809", "810"}
+RATE_CODES = {"DH-904", "805", "RL001"}
+TRANSIENT_CODES = {"DH-908", "DH-909", "DH-910", "800"}
+NOT_SUBSCRIBED_CODES = {"806"}
+
+
+class RateLimiter:
+    """Token bucket: `rate` calls per second, up to `burst` back-to-back."""
+
+    def __init__(self, rate, burst=1.0):
+        self.interval = 1.0 / float(rate)
+        self.capacity = max(1.0, float(burst))
+        self.tokens = self.capacity
+        self.updated = time.monotonic()
+        self.lock = threading.Lock()
+
+    def acquire(self):
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                self.tokens = min(self.capacity, self.tokens + (now - self.updated) / self.interval)
+                self.updated = now
+                if self.tokens >= 1.0:
+                    self.tokens -= 1.0
+                    return
+                wait = (1.0 - self.tokens) * self.interval
+            time.sleep(min(max(wait, 0.01), 5.0))
+
+
+@dataclass
+class ApiResult:
+    ok: bool
+    data: object = None
+    code: str = ""
+    message: str = ""
+    http_status: int = 0
+    kind: str = ""          # auth | rate | transient | not_subscribed | input | order | data | unknown
+
+    def short(self):
+        if self.ok:
+            return "ok"
+        return "%s %s %s (http %s)" % (self.kind, self.code, (self.message or "")[:160], self.http_status)
+
+
+def _first(x):
+    if isinstance(x, list):
+        return x[0] if x else None
+    return x
+
+
+class Broker:
+    def __init__(self, dhan, cfg):
+        self.dhan = dhan
+        self.cfg = cfg
+        http = dhan.dhan_http
+        http.timeout = float(cfg.HTTP_TIMEOUT_SECONDS)
+        self._wrap_parser(http)
+        self.lim = {
+            "order": RateLimiter(cfg.ORDER_RATE_PER_SEC, burst=2),
+            "data": RateLimiter(cfg.DATA_RATE_PER_SEC, burst=2),
+            "quote": RateLimiter(1.0 / cfg.QUOTE_MIN_INTERVAL_SECONDS, burst=1),
+            "chain": RateLimiter(1.0 / cfg.OPTION_CHAIN_MIN_INTERVAL_SECONDS, burst=1),
+            "other": RateLimiter(cfg.NON_TRADING_RATE_PER_SEC, burst=3),
+        }
+        self.calls = {k: 0 for k in self.lim}
+        self.auth_failed = False
+        self.not_subscribed = False
+        self.last_http_date = None
+
+    # ------------------------------------------------------------------ infra
+    def _wrap_parser(self, http):
+        orig = http._parse_response
+        broker = self
+
+        def parse(response):
+            out = orig(response)
+            try:
+                out["http_status"] = int(response.status_code)
+                broker.last_http_date = response.headers.get("Date")
+                if out.get("status") != "success":
+                    try:
+                        out["raw"] = response.json()
+                    except Exception:
+                        out["raw"] = (response.text or "")[:500]
+            except Exception:
+                pass
+            return out
+
+        http._parse_response = parse
+
+    @staticmethod
+    def _error_fields(obj):
+        """Pull (code, message) out of the various Dhan error shapes."""
+        if isinstance(obj, dict):
+            if obj.get("errorCode") or obj.get("error_code"):
+                return (str(obj.get("errorCode") or obj.get("error_code")),
+                        str(obj.get("errorMessage") or obj.get("error_message") or obj.get("errorType") or ""))
+            inner = obj.get("data")
+            if isinstance(inner, dict):
+                for k, v in inner.items():
+                    if str(k).isdigit():
+                        return str(k), str(v)
+                if inner.get("errorCode"):
+                    return str(inner.get("errorCode")), str(inner.get("errorMessage", ""))
+            rem = obj.get("remarks")
+            if isinstance(rem, dict) and (rem.get("error_code") or rem.get("errorCode")):
+                return (str(rem.get("error_code") or rem.get("errorCode")),
+                        str(rem.get("error_message") or rem.get("errorMessage") or ""))
+        return "", ""
+
+    def _to_result(self, resp):
+        if not isinstance(resp, dict):
+            return ApiResult(False, kind="unknown", message=str(resp)[:300])
+        hs = int(resp.get("http_status") or 0)
+        data = resp.get("data")
+        if resp.get("status") == "success":
+            # Data APIs wrap their payload: {"data": X, "status": "success"|"failed"}
+            if isinstance(data, dict) and "data" in data and "status" in data and len(data) <= 3:
+                if str(data.get("status")).lower() == "success":
+                    return ApiResult(True, data.get("data"), http_status=hs)
+                code, msg = self._error_fields(data)
+                return self._classify(code, msg or str(data)[:300], hs)
+            return ApiResult(True, data, http_status=hs)
+        code, msg = self._error_fields(resp.get("raw"))
+        if not code:
+            code, msg2 = self._error_fields({"remarks": resp.get("remarks")})
+            msg = msg or msg2
+        if not msg:
+            msg = str(resp.get("remarks") or resp.get("raw") or "")[:300]
+        return self._classify(code, msg, hs)
+
+    def _classify(self, code, msg, hs):
+        code = (code or "").strip()
+        if code in AUTH_CODES or hs in (401, 403):
+            kind = "auth"
+        elif code in RATE_CODES or hs == 429:
+            kind = "rate"
+        elif code in NOT_SUBSCRIBED_CODES:
+            kind = "not_subscribed"
+        elif code in TRANSIENT_CODES or hs >= 500 or hs == 0:
+            kind = "transient"          # hs == 0: network error / timeout inside the SDK
+        elif code == "DH-905":
+            kind = "input"
+        elif code == "DH-906":
+            kind = "order"
+        elif code == "DH-907":
+            kind = "data"
+        else:
+            kind = "unknown"
+        return ApiResult(False, None, code, msg, hs, kind)
+
+    def call(self, category, fn, *args, idempotent=True, retries=3, **kwargs):
+        attempt = 0
+        while True:
+            self.lim[category].acquire()
+            self.calls[category] += 1
+            try:
+                resp = fn(*args, **kwargs)
+            except Exception as e:  # SDK raises ValueError on local validation errors
+                resp = {"status": "failure", "remarks": "%s: %s" % (type(e).__name__, e), "data": "",
+                        "http_status": -1}
+            res = self._to_result(resp)
+            if res.ok:
+                return res
+            if res.kind == "auth":
+                self.auth_failed = True
+                log.critical("AUTH error from Dhan (%s). Token expired/invalid? New orders impossible.", res.short())
+                return res
+            if res.kind == "not_subscribed":
+                self.not_subscribed = True
+            if res.http_status == -1:
+                res.kind = "input"
+                return res
+            retryable = res.kind == "rate" or (idempotent and res.kind == "transient")
+            if not retryable or attempt >= retries:
+                return res
+            delay = (1.0 if res.kind == "rate" else 0.4) * (2 ** attempt) + random.uniform(0, 0.2)
+            log.warning("API %s retry %d in %.1fs: %s", getattr(fn, "__name__", "?"), attempt + 1, delay, res.short())
+            time.sleep(delay)
+            attempt += 1
+
+    # ------------------------------------------------------------- accounts
+    def fund_limits(self):
+        return self.call("other", self.dhan.get_fund_limits)
+
+    def positions(self):
+        r = self.call("other", self.dhan.get_positions)
+        if r.ok and not isinstance(r.data, list):
+            r.data = [] if not r.data else [r.data] if isinstance(r.data, dict) else []
+        return r
+
+    def order_list(self):
+        r = self.call("other", self.dhan.get_order_list)
+        if r.ok and not isinstance(r.data, list):
+            r.data = [] if not r.data else [r.data] if isinstance(r.data, dict) else []
+        return r
+
+    def order_by_id(self, order_id):
+        r = self.call("other", self.dhan.get_order_by_id, str(order_id))
+        if r.ok:
+            r.data = _first(r.data)
+        return r
+
+    def order_by_tag(self, tag):
+        r = self.call("other", self.dhan.get_order_by_correlationID, str(tag), retries=1)
+        if r.ok:
+            r.data = _first(r.data)
+        return r
+
+    def trade_book(self):
+        return self.call("other", self.dhan.get_trade_book)
+
+    def kill_switch_status(self):
+        return self.call("other", self.dhan.status_kill_switch, retries=1)
+
+    def set_pnl_exit(self, profit_value, loss_value):
+        return self.call("other", self.dhan.set_pnl_exit, profit_value, loss_value, ["INTRADAY"], False)
+
+    # ---------------------------------------------------------------- orders
+    def place_order(self, **kw):
+        return self.call("order", self.dhan.place_order, idempotent=False, **kw)
+
+    def modify_order(self, order_id, order_type, quantity, price, trigger_price, validity="DAY", leg_name="NA"):
+        return self.call("order", self.dhan.modify_order, str(order_id), order_type, leg_name, int(quantity),
+                         float(price), float(trigger_price), 0, validity, retries=2)
+
+    def cancel_order(self, order_id):
+        return self.call("order", self.dhan.cancel_order, str(order_id), retries=2)
+
+    def place_super_order(self, **kw):
+        return self.call("order", self.dhan.place_super_order, idempotent=False, **kw)
+
+    def modify_super_order(self, order_id, leg_name, **kw):
+        return self.call("order", self.dhan.modify_super_order, str(order_id), kw.pop("order_type", "LIMIT"),
+                         leg_name, retries=2, **kw)
+
+    def cancel_super_order(self, order_id, leg):
+        return self.call("order", self.dhan.cancel_super_order, str(order_id), leg, retries=2)
+
+    def super_order_list(self):
+        return self.call("other", self.dhan.get_super_order_list)
+
+    # ------------------------------------------------------------ market data
+    def intraday(self, security_id, segment, instrument, from_date, to_date, interval=5, oi=False):
+        return self.call("data", self.dhan.intraday_minute_data, str(security_id), segment, instrument,
+                         from_date, to_date, interval=int(interval), oi=bool(oi))
+
+    def expiry_list(self, under_id, under_segment):
+        return self.call("chain", self.dhan.expiry_list, int(under_id), under_segment)
+
+    def option_chain(self, under_id, under_segment, expiry):
+        return self.call("chain", self.dhan.option_chain, int(under_id), under_segment, expiry)
+
+    def quote(self, segment, ids):
+        """Full market quote: returns {security_id(str): quote_dict}."""
+        r = self.call("quote", self.dhan.quote_data, {segment: [int(i) for i in ids]})
+        if r.ok:
+            seg = (r.data or {}).get(segment, {}) if isinstance(r.data, dict) else {}
+            r.data = {str(k): v for k, v in seg.items()}
+        return r
+
+
+# =============================================================================
+# module: data.py
+# =============================================================================
+"""
+data.py - clock, instrument master, historical candles, candle store, option selection.
+
+Nothing here writes to disk: the instrument master is downloaded into memory
+(the SDK's fetch_security_list() writes a CSV file, which Dhan Cloud blocks).
+"""
+
+import io
+import logging
+import math
+import time
+from dataclasses import dataclass
+from datetime import date, datetime, time as dtime, timedelta, timezone
+
+import numpy as np
+import pandas as pd
+import requests
+
+log = logging.getLogger("nbcb.data")
+
+IST = timezone(timedelta(hours=5, minutes=30))
+CANDLE_SECONDS = 300
+
+
+# --------------------------------------------------------------------------- #
+# clock
+# --------------------------------------------------------------------------- #
+class Clock:
+    """Wall clock in IST, with an optional correction measured against Dhan's servers."""
+
+    def __init__(self):
+        self.offset = 0.0
+
+    def ts(self):
+        return datetime.now(timezone.utc).timestamp() + self.offset
+
+    def now(self):
+        return datetime.fromtimestamp(self.ts(), IST).replace(tzinfo=None)
+
+    def calibrate(self, http_date_header, max_apply=120.0, min_apply=1.5):
+        """Use an HTTP `Date` header (1 s resolution) to detect gross clock skew."""
+        if not http_date_header:
+            return None
+        try:
+            from email.utils import parsedate_to_datetime
+            server = parsedate_to_datetime(http_date_header).timestamp() + 0.5
+            skew = server - datetime.now(timezone.utc).timestamp()
+            if min_apply <= abs(skew) <= max_apply:
+                self.offset = skew
+            return skew
+        except Exception:
+            return None
+
+
+def ist_from_epoch(ts):
+    return datetime.fromtimestamp(float(ts), IST).replace(tzinfo=None)
+
+
+def epoch_from_ist(dt):
+    return dt.replace(tzinfo=IST).timestamp()
+
+
+def parse_hhmm(s):
+    h, m = str(s).split(":")[:2]
+    return dtime(int(h), int(m))
+
+
+def at(d, hhmm):
+    return datetime.combine(d, parse_hhmm(hhmm))
+
+
+# --------------------------------------------------------------------------- #
+# trading calendar
+# --------------------------------------------------------------------------- #
+class Calendar:
+    def __init__(self, holidays, session_start="09:15", session_end="15:30"):
+        self.holidays = set()
+        for h in holidays or []:
+            try:
+                self.holidays.add(date.fromisoformat(str(h)))
+            except ValueError:
+                log.warning("Ignoring bad holiday date %r", h)
+        self.start = parse_hhmm(session_start)
+        self.end = parse_hhmm(session_end)
+
+    def is_trading_day(self, d):
+        return d.weekday() < 5 and d not in self.holidays
+
+    def next_trading_day(self, d):
+        d = d + timedelta(days=1)
+        while not self.is_trading_day(d):
+            d += timedelta(days=1)
+        return d
+
+    def last_candle_start(self, d):
+        return datetime.combine(d, self.end) - timedelta(seconds=CANDLE_SECONDS)
+
+    def next_candle_starts(self, last_start, n):
+        """The next n 5-min candle start times inside market hours after `last_start`."""
+        out = []
+        t = last_start
+        while len(out) < n:
+            t = t + timedelta(seconds=CANDLE_SECONDS)
+            if t.time() < self.start or t > self.last_candle_start(t.date()) or not self.is_trading_day(t.date()):
+                d = t.date() if (t.time() < self.start and self.is_trading_day(t.date())) else self.next_trading_day(t.date())
+                t = datetime.combine(d, self.start)
+            out.append(t)
+        return out
+
+
+# --------------------------------------------------------------------------- #
+# instrument master
+# --------------------------------------------------------------------------- #
+MASTER_COLS = ["EXCH_ID", "SEGMENT", "SECURITY_ID", "INSTRUMENT", "UNDERLYING_SECURITY_ID", "UNDERLYING_SYMBOL",
+               "SYMBOL_NAME", "DISPLAY_NAME", "LOT_SIZE", "SM_EXPIRY_DATE", "STRIKE_PRICE", "OPTION_TYPE",
+               "TICK_SIZE"]
+
+
+@dataclass
+class Contract:
+    security_id: str
+    segment: str            # IDX_I / NSE_FNO
+    instrument: str         # INDEX / FUTIDX / OPTIDX
+    symbol: str
+    display: str
+    underlying: str
+    lot_size: int
+    tick_size: float        # rupees
+    expiry: object = None   # date or None
+    strike: float = 0.0
+    option_type: str = ""
+
+    def label(self):
+        return self.display or self.symbol
+
+
+def normalise_tick(raw):
+    """Dhan's master gives F&O tick sizes in paise (5.0 = Rs 0.05) and index ticks in rupees."""
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return 0.05
+    if v <= 0:
+        return 0.05
+    return v / 100.0 if v >= 1.0 else v
+
+
+def download_master(url, underlyings, timeout=90, tries=3):
+    """Download the detailed instrument master into memory and keep only the rows we need."""
+    last = None
+    for i in range(tries):
+        try:
+            r = requests.get(url, timeout=timeout)
+            r.raise_for_status()
+            df = pd.read_csv(io.BytesIO(r.content), usecols=lambda c: c in MASTER_COLS, dtype=str,
+                             low_memory=False)
+            del r
+            return filter_master(df, underlyings)
+        except (requests.RequestException, ValueError) as e:
+            last = e
+            log.warning("Instrument master download failed (%d/%d): %s", i + 1, tries, type(e).__name__)
+            time.sleep(5 * (i + 1))
+    raise IOError("instrument master unavailable: %s" % last)
+
+
+def filter_master(df, underlyings):
+    und = set(underlyings)
+    df = df[df["EXCH_ID"] == "NSE"]
+    idx = df[(df["SEGMENT"] == "I") & (df["SYMBOL_NAME"].isin(und))]
+    drv = df[(df["INSTRUMENT"].isin(["FUTIDX", "OPTIDX"])) & (df["UNDERLYING_SYMBOL"].isin(und))]
+    out = pd.concat([idx, drv], ignore_index=True)
+    return out.reset_index(drop=True)
+
+
+class InstrumentMaster:
+    def __init__(self, df):
+        self.df = df.copy()
+        self.df["_expiry"] = pd.to_datetime(self.df["SM_EXPIRY_DATE"].str.slice(0, 10), format="%Y-%m-%d",
+                                            errors="coerce").dt.date
+        self.df["_strike"] = pd.to_numeric(self.df["STRIKE_PRICE"], errors="coerce")
+        self.by_id = {}
+        for _, row in self.df.iterrows():
+            self.by_id[str(row["SECURITY_ID"])] = row
+
+    def _contract(self, row, underlying):
+        seg = "IDX_I" if row["SEGMENT"] == "I" else "NSE_FNO"
+        exp = row["_expiry"] if isinstance(row["_expiry"], date) and row["_expiry"].year > 1900 else None
+        strike = float(row["_strike"]) if not pd.isna(row["_strike"]) else 0.0
+        try:
+            lot = int(float(row["LOT_SIZE"]))
+        except (TypeError, ValueError):
+            lot = 0
+        return Contract(security_id=str(row["SECURITY_ID"]), segment=seg, instrument=str(row["INSTRUMENT"]),
+                        symbol=str(row["SYMBOL_NAME"]), display=str(row["DISPLAY_NAME"]), underlying=underlying,
+                        lot_size=lot, tick_size=normalise_tick(row["TICK_SIZE"]), expiry=exp, strike=strike,
+                        option_type=str(row["OPTION_TYPE"]) if row["OPTION_TYPE"] in ("CE", "PE") else "")
+
+    def spot(self, underlying):
+        rows = self.df[(self.df["SEGMENT"] == "I") & (self.df["SYMBOL_NAME"] == underlying)]
+        if rows.empty:
+            raise LookupError("index %s not found in instrument master" % underlying)
+        return self._contract(rows.iloc[0], underlying)
+
+    def futures(self, underlying, today, roll_on_expiry_day=True):
+        rows = self.df[(self.df["INSTRUMENT"] == "FUTIDX") & (self.df["UNDERLYING_SYMBOL"] == underlying)]
+        rows = rows[rows["_expiry"].notna()]
+        rows = rows[rows["_expiry"] > today] if roll_on_expiry_day else rows[rows["_expiry"] >= today]
+        if rows.empty:
+            raise LookupError("no live futures for %s" % underlying)
+        return self._contract(rows.sort_values("_expiry").iloc[0], underlying)
+
+    def by_security(self, security_id):
+        row = self.by_id.get(str(security_id))
+        if row is None:
+            return None
+        und = row["UNDERLYING_SYMBOL"] if row["SEGMENT"] != "I" else row["SYMBOL_NAME"]
+        return self._contract(row, str(und))
+
+    def option(self, underlying, expiry, strike, option_type):
+        rows = self.df[(self.df["INSTRUMENT"] == "OPTIDX") & (self.df["UNDERLYING_SYMBOL"] == underlying)
+                       & (self.df["_expiry"] == expiry) & (self.df["OPTION_TYPE"] == option_type)
+                       & ((self.df["_strike"] - float(strike)).abs() < 1e-6)]
+        if rows.empty:
+            return None
+        return self._contract(rows.iloc[0], underlying)
+
+
+# --------------------------------------------------------------------------- #
+# candles
+# --------------------------------------------------------------------------- #
+CANDLE_COLS = ["open", "high", "low", "close", "volume", "oi"]
+_SESSION_LO, _SESSION_HI = 9 * 3600, 15 * 3600 + 30 * 60      # IST seconds of day (pre-open included)
+_epoch_note = {"logged": False}
+
+
+def epoch_shift(starts):
+    """0 if the API's timestamps are true UTC epochs, 19800 if they are IST wall-clock epochs.
+
+    Decided from the data itself: real candles fall inside market hours (IST)."""
+    a = np.asarray(starts, dtype=np.int64)
+    if a.size == 0:
+        return 0
+    tod_true = (a + 19800) % 86400
+    if ((tod_true >= _SESSION_LO) & (tod_true < _SESSION_HI)).mean() >= 0.9:
+        return 0
+    tod_ist = a % 86400
+    if ((tod_ist >= _SESSION_LO) & (tod_ist < _SESSION_HI)).mean() >= 0.9:
+        if not _epoch_note["logged"]:
+            _epoch_note["logged"] = True
+            log.warning("History API timestamps look IST-shifted; correcting by -19800 s")
+        return 19800
+    return 0
+
+
+def parse_intraday(payload, now_ts=None, closed_only=True):
+    """Dhan /charts/intraday arrays -> DataFrame indexed by candle start (UTC epoch seconds)."""
+    if not isinstance(payload, dict) or not payload.get("timestamp"):
+        return pd.DataFrame(columns=CANDLE_COLS)
+    n = len(payload["timestamp"])
+
+    def col(name):
+        v = payload.get(name)
+        if not isinstance(v, list) or len(v) != n:
+            return [np.nan] * n
+        return v
+
+    df = pd.DataFrame({
+        "open": col("open"), "high": col("high"), "low": col("low"), "close": col("close"),
+        "volume": col("volume"), "oi": col("open_interest"),
+    }, index=pd.Index([int(float(t)) for t in payload["timestamp"]], name="start"))
+    shift = epoch_shift(df.index.to_numpy())
+    if shift:
+        df.index = df.index - shift
+    df = df.apply(pd.to_numeric, errors="coerce")
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    df = df.dropna(subset=["open", "high", "low", "close"])
+    if closed_only and now_ts is not None:
+        df = df[df.index + CANDLE_SECONDS <= now_ts + 0.001]
+    return df
+
+
+class CandleStore:
+    """Closed 5-min candles of one instrument, keyed by candle start epoch."""
+
+    def __init__(self, name, max_rows=3000):
+        self.name = name
+        self.max_rows = max_rows
+        self.df = pd.DataFrame(columns=CANDLE_COLS + ["src"])
+
+    def __len__(self):
+        return len(self.df)
+
+    def merge_api(self, api_df, overwrite_ticks=True):
+        """Insert official candles; they replace tick-built ones for the same start."""
+        if api_df is None or api_df.empty:
+            return 0
+        api = api_df[CANDLE_COLS].copy()
+        api["src"] = "api"
+        if self.df.empty:
+            self.df = api
+        else:
+            keep = self.df.loc[~self.df.index.isin(api.index)] if overwrite_ticks else self.df
+            if not overwrite_ticks:
+                api = api.loc[~api.index.isin(self.df.index)]
+            # live OI snapshots are kept when the API row has no OI
+            if overwrite_ticks:
+                common = self.df.index.intersection(api.index)
+                for s in common:
+                    if (pd.isna(api.at[s, "oi"]) or api.at[s, "oi"] <= 0) and not pd.isna(self.df.at[s, "oi"]):
+                        api.at[s, "oi"] = self.df.at[s, "oi"]
+            self.df = pd.concat([keep, api]).sort_index()
+        self._trim()
+        return len(api)
+
+    def upsert(self, start, o, h, l, c, v, oi, src="tick"):
+        row = {"open": float(o), "high": float(h), "low": float(l), "close": float(c),
+               "volume": float(v), "oi": float(oi) if oi is not None else np.nan, "src": src}
+        if start in self.df.index and self.df.at[start, "src"] == "api" and src != "api":
+            if not pd.isna(row["oi"]) and (pd.isna(self.df.at[start, "oi"]) or self.df.at[start, "oi"] <= 0):
+                self.df.at[start, "oi"] = row["oi"]
+            return
+        self.df.loc[int(start)] = row
+        self.df = self.df.sort_index()
+        self._trim()
+
+    def _trim(self):
+        if len(self.df) > self.max_rows:
+            self.df = self.df.iloc[-self.max_rows:]
+
+    def last_start(self):
+        return int(self.df.index[-1]) if len(self.df) else None
+
+    def has(self, start):
+        return int(start) in self.df.index
+
+    def tail(self, n):
+        return self.df.iloc[-n:]
+
+    def closes(self):
+        return self.df["close"].to_numpy(dtype=float)
+
+    def ois(self):
+        return self.df["oi"].to_numpy(dtype=float)
+
+    def ohlcv_for_kronos(self, n):
+        t = self.df.iloc[-n:]
+        x = t[["open", "high", "low", "close", "volume"]].astype(float).reset_index(drop=True)
+        ts = pd.Series([ist_from_epoch(s) for s in t.index])
+        return x, ts
+
+    def today_rows(self, day):
+        lo = epoch_from_ist(datetime.combine(day, dtime(0, 0)))
+        return self.df[(self.df.index >= lo) & (self.df.index < lo + 86400)]
+
+
+def session_vwap(store, day):
+    """Fallback VWAP from today's candles (typical price x volume)."""
+    t = store.today_rows(day)
+    if t.empty:
+        return float("nan")
+    v = t["volume"].to_numpy(dtype=float)
+    if np.nansum(v) <= 0:
+        return float("nan")
+    tp = (t["high"] + t["low"] + t["close"]).to_numpy(dtype=float) / 3.0
+    return float(np.nansum(tp * v) / np.nansum(v))
+
+
+def fetch_history(broker, contract, instrument, days_back, today, now_ts, oi, interval=5):
+    """Closed candles for the last `days_back` calendar days up to now (toDate is exclusive)."""
+    frm = (today - timedelta(days=int(days_back))).isoformat()
+    to = (today + timedelta(days=1)).isoformat()
+    r = broker.intraday(contract.security_id, contract.segment, instrument, frm, to, interval=interval, oi=oi)
+    if not r.ok:
+        return None, r
+    return parse_intraday(r.data, now_ts=now_ts, closed_only=True), r
+
+
+# --------------------------------------------------------------------------- #
+# option selection
+# --------------------------------------------------------------------------- #
+def choose_expiry(expiries, today):
+    """Nearest expiry; on that expiry's own day use the next one."""
+    ds = []
+    for e in expiries or []:
+        try:
+            ds.append(date.fromisoformat(str(e)[:10]))
+        except ValueError:
+            continue
+    ds = sorted(d for d in ds if d >= today)
+    for d in ds:
+        if d > today:
+            return d
+    return None
+
+
+def pick_atm(chain):
+    """From an option-chain payload: (spot, strike, ce_dict, pe_dict) with strike closest to spot."""
+    if not isinstance(chain, dict):
+        return None
+    spot = float(chain.get("last_price") or 0)
+    oc = chain.get("oc") or {}
+    if spot <= 0 or not oc:
+        return None
+    best = None
+    for k, v in oc.items():
+        try:
+            s = float(k)
+        except (TypeError, ValueError):
+            continue
+        d = abs(s - spot)
+        if best is None or d < best[0] - 1e-9 or (abs(d - best[0]) <= 1e-9 and s < best[1]):
+            best = (d, s, v)
+    if best is None:
+        return None
+    _, strike, v = best
+    return spot, strike, (v or {}).get("ce") or {}, (v or {}).get("pe") or {}
+
+
+def round_tick(price, tick, mode="nearest"):
+    if tick <= 0:
+        return round(price, 2)
+    q = price / tick
+    if mode == "up":
+        n = math.ceil(q - 1e-9)
+    elif mode == "down":
+        n = math.floor(q + 1e-9)
+    else:
+        n = round(q)
+    return round(n * tick, 2)
+
+
+# =============================================================================
+# module: feed.py
+# =============================================================================
+"""
+feed.py - DhanHQ v2 WebSocket feeds and live per-candle state.
+
+* MarketFeed: wss://api-feed.dhan.co (binary, little-endian). Full packets
+  (code 8, 162 bytes: LTP/LTQ/LTT/ATP/volume/OI + 5-level depth) for futures and
+  the open option; Ticker packets (code 2) for the indices.
+* Depth20Feed: wss://depth-api-feed.dhan.co/twentydepth (code 41 bid / 51 ask,
+  20 x {f64 price, u32 qty, u32 orders}). Optional: if the plan or the server
+  refuses it we fall back to the 5-level depth inside Full packets.
+* LiveState: latest quote per instrument + one open "bucket" per 5-min candle
+  per instrument with OHLC, volume, buy/sell-classified volume (quote rule with
+  tick-rule fallback), 1-second depth samples, OI and ATP (the exchange's
+  session VWAP) at candle close.
+
+Both feeds run in daemon threads, reconnect with backoff and re-subscribe.
+Packets can arrive stacked in one WebSocket message; we split by packet size.
+"""
+
+import json
+import logging
+import struct
+import threading
+import time
+from collections import deque
+
+log = logging.getLogger("nbcb.feed")
+
+CANDLE = 300
+SEG_NAME = {0: "IDX_I", 1: "NSE_EQ", 2: "NSE_FNO", 3: "NSE_CURRENCY", 4: "BSE_EQ", 5: "MCX_COMM",
+            7: "BSE_CURRENCY", 8: "BSE_FNO"}
+FEED_SIZES = {2: 16, 4: 50, 5: 12, 6: 16, 7: 8, 8: 162, 50: 10}
+REQ_TICKER, REQ_QUOTE, REQ_FULL = 15, 17, 21
+DISCONNECT_REASONS = {805: "too many connections/requests", 806: "Data APIs not subscribed",
+                      807: "access token expired", 808: "authentication failed", 809: "access token invalid",
+                      810: "client id invalid"}
+FATAL_DISCONNECTS = {806, 807, 808, 809, 810}
+
+_TICK = struct.Struct("<fi")
+_QUOTE = struct.Struct("<fHifiiiffff")
+_FULL = struct.Struct("<fHifiiiiiiffff")
+_DEPTH5 = struct.Struct("<iiHHff")
+_DEPTH20 = struct.Struct("<dII")
+
+
+# --------------------------------------------------------------------------- #
+# binary parsers
+# --------------------------------------------------------------------------- #
+def parse_market_feed(buf):
+    """Split and decode one WebSocket message from the market feed."""
+    out = []
+    i, n = 0, len(buf)
+    while i + 8 <= n:
+        code = buf[i]
+        seg = buf[i + 3]
+        sid = struct.unpack_from("<i", buf, i + 4)[0]
+        size = FEED_SIZES.get(code)
+        if size is None:
+            hdr_len = struct.unpack_from("<H", buf, i + 1)[0]
+            size = hdr_len if 8 <= hdr_len <= n - i else 0
+            if not size:
+                break
+        if i + size > n:
+            break
+        p = {"code": code, "segment": SEG_NAME.get(seg, str(seg)), "security_id": str(sid)}
+        if code == 2:
+            p["ltp"], p["ltt"] = _TICK.unpack_from(buf, i + 8)
+        elif code == 4:
+            (p["ltp"], p["ltq"], p["ltt"], p["atp"], p["volume"], p["total_sell"], p["total_buy"],
+             p["day_open"], p["day_close"], p["day_high"], p["day_low"]) = _QUOTE.unpack_from(buf, i + 8)
+        elif code == 5:
+            p["oi"] = struct.unpack_from("<i", buf, i + 8)[0]
+        elif code == 6:
+            p["prev_close"], p["prev_oi"] = _TICK.unpack_from(buf, i + 8)
+        elif code == 8:
+            (p["ltp"], p["ltq"], p["ltt"], p["atp"], p["volume"], p["total_sell"], p["total_buy"], p["oi"],
+             p["oi_high"], p["oi_low"], p["day_open"], p["day_close"], p["day_high"],
+             p["day_low"]) = _FULL.unpack_from(buf, i + 8)
+            bids, asks = [], []
+            for k in range(5):
+                bq, aq, bo, ao, bp, ap = _DEPTH5.unpack_from(buf, i + 62 + 20 * k)
+                bids.append((bp, bq, bo))
+                asks.append((ap, aq, ao))
+            p["bids"], p["asks"] = bids, asks
+        elif code == 50:
+            p["reason"] = struct.unpack_from("<h", buf, i + 8)[0]
+        out.append(p)
+        i += size
+    return out
+
+
+def parse_depth20(buf):
+    """Split and decode one message from the 20-level depth feed."""
+    out = []
+    i, n = 0, len(buf)
+    while i + 12 <= n:
+        hdr_len = struct.unpack_from("<H", buf, i)[0]
+        code = buf[i + 2]
+        seg = buf[i + 3]
+        sid = struct.unpack_from("<i", buf, i + 4)[0]
+        if code in (41, 51):
+            size = 12 + 20 * 16
+        elif code == 50:
+            size = 14
+        else:
+            size = hdr_len if 12 <= hdr_len <= n - i else 0
+            if not size:
+                break
+        if i + size > n:
+            break
+        p = {"code": code, "segment": SEG_NAME.get(seg, str(seg)), "security_id": str(sid)}
+        if code in (41, 51):
+            levels = []
+            for k in range(20):
+                price, qty, orders = _DEPTH20.unpack_from(buf, i + 12 + 16 * k)
+                levels.append((price, qty, orders))
+            p["side"] = "bid" if code == 41 else "ask"
+            p["levels"] = levels
+        elif code == 50:
+            p["reason"] = struct.unpack_from("<h", buf, i + 12)[0]
+        out.append(p)
+        i += size
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# live state
+# --------------------------------------------------------------------------- #
+class Bucket:
+    __slots__ = ("start", "open", "high", "low", "close", "volume", "buy_vol", "sell_vol", "n_trades",
+                 "bid_sum", "ask_sum", "ratio_sum", "n_samples", "depth_src", "oi", "atp",
+                 "first_recv", "last_recv", "max_gap", "complete")
+
+    def __init__(self, start, complete):
+        self.start = start
+        self.open = self.high = self.low = self.close = None
+        self.volume = self.buy_vol = self.sell_vol = 0.0
+        self.n_trades = 0
+        self.bid_sum = self.ask_sum = self.ratio_sum = 0.0
+        self.n_samples = 0
+        self.depth_src = ""
+        self.oi = None
+        self.atp = None
+        self.first_recv = None
+        self.last_recv = None
+        self.max_gap = 0.0
+        self.complete = complete
+
+    def price(self, px):
+        if self.open is None:
+            self.open = self.high = self.low = px
+        else:
+            self.high = max(self.high, px)
+            self.low = min(self.low, px)
+        self.close = px
+
+
+class Inst:
+    __slots__ = ("security_id", "segment", "flow", "ltp", "ltt", "atp", "volume", "oi", "total_buy",
+                 "total_sell", "bids", "asks", "d20_bid", "d20_ask", "d20_bid_ts", "d20_ask_ts",
+                 "bid_ts", "last_trade_px", "last_side", "recv_ts", "packets", "buckets", "connected_since")
+
+    def __init__(self, security_id, segment, flow):
+        self.security_id = security_id
+        self.segment = segment
+        self.flow = flow
+        self.ltp = self.ltt = self.atp = self.volume = self.oi = None
+        self.total_buy = self.total_sell = None
+        self.bids = self.asks = None
+        self.d20_bid = self.d20_ask = None
+        self.d20_bid_ts = self.d20_ask_ts = 0.0
+        self.bid_ts = 0.0
+        self.last_trade_px = None
+        self.last_side = 0
+        self.recv_ts = 0.0
+        self.packets = 0
+        self.buckets = {}
+        self.connected_since = None
+
+
+class LiveState:
+    """Thread-safe store fed by the WebSocket threads, read by the strategy loop."""
+
+    def __init__(self, cfg, clock):
+        self.cfg = cfg
+        self.clock = clock
+        self.lock = threading.RLock()
+        self.inst = {}
+        self.ltt_offset = None        # 0 if LTT is true epoch, 19800 if IST-shifted; detected at runtime
+        self._ltt_votes = deque(maxlen=31)
+        self.fatal = None
+        self.depth20_ok = False
+        self.feed_connected = False
+        self._sampler = None
+        self._stop = threading.Event()
+
+    # -- registration --------------------------------------------------------
+    def register(self, security_id, segment, flow=False):
+        with self.lock:
+            sid = str(security_id)
+            if sid not in self.inst:
+                self.inst[sid] = Inst(sid, segment, flow)
+            else:
+                self.inst[sid].flow = self.inst[sid].flow or flow
+            return self.inst[sid]
+
+    def on_connected(self, connected):
+        with self.lock:
+            self.feed_connected = connected
+            now = self.clock.ts()
+            for it in self.inst.values():
+                if connected:
+                    if it.connected_since is None:
+                        it.connected_since = now
+                else:
+                    it.connected_since = None
+                    for b in it.buckets.values():
+                        b.complete = False
+
+    # -- time helpers ----------------------------------------------------------
+    def _event_ts(self, ltt, recv):
+        if ltt and ltt > 0:
+            if self.ltt_offset is None:
+                d = ltt - recv
+                if abs(d - 19800) < 900:
+                    self._ltt_votes.append(19800)
+                elif abs(d) < 900:
+                    self._ltt_votes.append(0)
+                if len(self._ltt_votes) >= 15:
+                    self.ltt_offset = max(set(self._ltt_votes), key=list(self._ltt_votes).count)
+                    log.info("Feed LTT epoch offset detected: %+d s", self.ltt_offset)
+            if self.ltt_offset is not None:
+                ev = ltt - self.ltt_offset
+                if abs(ev - recv) <= 3.0:
+                    return ev
+        return recv
+
+    def _bucket(self, it, ts):
+        start = int(ts // CANDLE) * CANDLE
+        b = it.buckets.get(start)
+        if b is None:
+            complete = it.connected_since is not None and it.connected_since <= start + 1.0
+            b = Bucket(start, complete)
+            it.buckets[start] = b
+            if len(it.buckets) > 4:
+                for k in sorted(it.buckets)[:-4]:
+                    del it.buckets[k]
+        return b
+
+    def _touch(self, it, b, recv):
+        if b.last_recv is not None:
+            b.max_gap = max(b.max_gap, recv - b.last_recv)
+        else:
+            gap0 = recv - b.start
+            if gap0 > 0:
+                b.max_gap = max(b.max_gap, gap0)
+            b.first_recv = recv
+        b.last_recv = recv
+
+    # -- feed callbacks ----------------------------------------------------------
+    def on_market_packets(self, packets, recv=None):
+        recv = self.clock.ts() if recv is None else recv
+        with self.lock:
+            for p in packets:
+                code = p["code"]
+                if code == 50:
+                    reason = int(p.get("reason", 0))
+                    log.error("Market feed disconnect packet: %s %s", reason, DISCONNECT_REASONS.get(reason, ""))
+                    if reason in FATAL_DISCONNECTS:
+                        self.fatal = reason
+                    continue
+                it = self.inst.get(p["security_id"])
+                if it is None:
+                    continue
+                it.packets += 1
+                it.recv_ts = recv
+                if code == 2:
+                    self._on_ticker(it, p, recv)
+                elif code == 8:
+                    self._on_full(it, p, recv)
+                elif code == 4:
+                    self._on_full(it, p, recv)   # same trade fields, no depth/OI
+                elif code == 5:
+                    it.oi = p["oi"]
+                    b = self._bucket(it, recv)
+                    b.oi = p["oi"]
+
+    def _on_ticker(self, it, p, recv):
+        ltp = float(p["ltp"])
+        if ltp <= 0:
+            return
+        it.ltp = ltp
+        it.ltt = p["ltt"]
+        b = self._bucket(it, self._event_ts(p["ltt"], recv))
+        self._touch(it, b, recv)
+        b.price(ltp)
+
+    def _on_full(self, it, p, recv):
+        ltp = float(p["ltp"])
+        vol = p.get("volume")
+        prev_vol = it.volume
+        prev_bid, prev_ask = self.best_bid_ask(it)
+        ev = self._event_ts(p.get("ltt"), recv)
+        b = self._bucket(it, ev)
+        self._touch(it, b, recv)
+        if vol is not None and prev_vol is not None and vol > prev_vol and ltp > 0:
+            dv = float(vol - prev_vol)
+            if prev_ask and ltp >= prev_ask:
+                side = 1
+            elif prev_bid and ltp <= prev_bid:
+                side = -1
+            elif it.last_trade_px is not None and ltp > it.last_trade_px:
+                side = 1
+            elif it.last_trade_px is not None and ltp < it.last_trade_px:
+                side = -1
+            else:
+                side = it.last_side
+            b.volume += dv
+            b.n_trades += 1
+            if side > 0:
+                b.buy_vol += dv
+            elif side < 0:
+                b.sell_vol += dv
+            b.price(ltp)
+            it.last_trade_px = ltp
+            it.last_side = side
+        if ltp > 0:
+            it.ltp = ltp
+        it.ltt = p.get("ltt")
+        if vol is not None:
+            it.volume = vol
+        if p.get("atp"):
+            it.atp = float(p["atp"])
+            b.atp = it.atp
+        if p.get("oi"):
+            it.oi = p["oi"]
+            b.oi = p["oi"]
+        if p.get("total_buy") is not None:
+            it.total_buy, it.total_sell = p["total_buy"], p["total_sell"]
+        if p.get("bids"):
+            it.bids, it.asks = p["bids"], p["asks"]
+            it.bid_ts = recv
+
+    def on_depth20_packets(self, packets, recv=None):
+        recv = self.clock.ts() if recv is None else recv
+        with self.lock:
+            for p in packets:
+                if p["code"] == 50:
+                    reason = int(p.get("reason", 0))
+                    log.error("20-depth feed disconnect packet: %s %s", reason, DISCONNECT_REASONS.get(reason, ""))
+                    continue
+                it = self.inst.get(p["security_id"])
+                if it is None:
+                    continue
+                if p["side"] == "bid":
+                    it.d20_bid, it.d20_bid_ts = p["levels"], recv
+                else:
+                    it.d20_ask, it.d20_ask_ts = p["levels"], recv
+                self.depth20_ok = True
+
+    # -- readers ---------------------------------------------------------------------
+    def best_bid_ask(self, it):
+        now = self.clock.ts()
+        bid = ask = None
+        if it.d20_bid and now - it.d20_bid_ts < 5 and it.d20_bid[0][0] > 0:
+            bid = it.d20_bid[0][0]
+        if it.d20_ask and now - it.d20_ask_ts < 5 and it.d20_ask[0][0] > 0:
+            ask = it.d20_ask[0][0]
+        if it.bids and (bid is None or it.bid_ts >= it.d20_bid_ts):
+            if it.bids[0][0] > 0:
+                bid = it.bids[0][0]
+        if it.asks and (ask is None or it.bid_ts >= it.d20_ask_ts):
+            if it.asks[0][0] > 0:
+                ask = it.asks[0][0]
+        return bid, ask
+
+    def quote(self, security_id):
+        """Latest (ltp, bid, ask, age_seconds) or None."""
+        with self.lock:
+            it = self.inst.get(str(security_id))
+            if it is None or it.ltp is None:
+                return None
+            bid, ask = self.best_bid_ask(it)
+            return it.ltp, bid, ask, self.clock.ts() - it.recv_ts
+
+    def snapshot(self, security_id):
+        with self.lock:
+            it = self.inst.get(str(security_id))
+            if it is None:
+                return None
+            return {"ltp": it.ltp, "oi": it.oi, "atp": it.atp, "volume": it.volume, "recv_ts": it.recv_ts,
+                    "packets": it.packets}
+
+    def depth_totals(self, it, now):
+        mode = str(self.cfg.DEPTH_SOURCE).lower()
+        if mode in ("auto", "20") and it.d20_bid and it.d20_ask and now - it.d20_bid_ts < 5 \
+                and now - it.d20_ask_ts < 5:
+            return sum(q for _, q, _ in it.d20_bid), sum(q for _, q, _ in it.d20_ask), "20"
+        if mode == "totals" and it.total_buy is not None and now - it.recv_ts < 30:
+            return float(it.total_buy), float(it.total_sell), "totals"
+        if mode in ("auto", "5", "20") and it.bids and now - it.bid_ts < 30:
+            return sum(q for _, q, _ in it.bids), sum(q for _, q, _ in it.asks), "5"
+        return None
+
+    def sample_depth(self, now=None):
+        now = self.clock.ts() if now is None else now
+        with self.lock:
+            for it in self.inst.values():
+                if not it.flow:
+                    continue
+                tot = self.depth_totals(it, now)
+                if tot is None:
+                    continue
+                bq, aq, src = tot
+                b = self._bucket(it, now)
+                b.bid_sum += bq
+                b.ask_sum += aq
+                if aq > 0:
+                    b.ratio_sum += bq / aq
+                b.n_samples += 1
+                if src not in b.depth_src:
+                    b.depth_src += src if not b.depth_src else "+" + src
+
+    def start_sampler(self):
+        if self._sampler is not None:
+            return
+
+        def loop():
+            period = float(self.cfg.DEPTH_SAMPLE_SECONDS)
+            nxt = time.monotonic()
+            while not self._stop.is_set():
+                try:
+                    self.sample_depth()
+                except Exception as e:  # never let the sampler die
+                    log.warning("depth sampler error: %s", e)
+                nxt += period
+                time.sleep(max(0.05, nxt - time.monotonic()))
+
+        self._sampler = threading.Thread(target=loop, name="depth-sampler", daemon=True)
+        self._sampler.start()
+
+    def stop(self):
+        self._stop.set()
+
+    def close_candle(self, security_id, start):
+        """Pop the bucket for candle `start` and summarise it."""
+        with self.lock:
+            it = self.inst.get(str(security_id))
+            if it is None:
+                return None
+            b = it.buckets.pop(int(start), None)
+            if b is None:
+                return {"start": int(start), "present": False, "ltp": it.ltp, "oi": it.oi, "atp": it.atp,
+                        "connected": self.feed_connected}
+            end_gap = (start + CANDLE) - (b.last_recv or start)
+            if self.cfg.DEPTH_IMBALANCE_METHOD == "mean_of_ratios":
+                imb = b.ratio_sum / b.n_samples if b.n_samples else float("nan")
+            else:
+                imb = b.bid_sum / b.ask_sum if b.ask_sum > 0 else float("nan")
+            return {
+                "start": b.start, "present": b.open is not None,
+                "open": b.open, "high": b.high, "low": b.low, "close": b.close,
+                "volume": b.volume, "buy_vol": b.buy_vol, "sell_vol": b.sell_vol,
+                "delta": b.buy_vol - b.sell_vol, "n_trades": b.n_trades,
+                "imbalance": imb, "depth_samples": b.n_samples, "depth_src": b.depth_src,
+                "oi": b.oi if b.oi is not None else it.oi, "atp": b.atp if b.atp is not None else it.atp,
+                "max_gap": max(b.max_gap, end_gap), "complete": b.complete, "ltp": it.ltp,
+                "connected": self.feed_connected,
+            }
+
+
+# --------------------------------------------------------------------------- #
+# WebSocket clients
+# --------------------------------------------------------------------------- #
+class _WSClient(threading.Thread):
+    name_ = "ws"
+
+    def __init__(self, url, live, cfg):
+        super().__init__(name=self.name_, daemon=True)
+        self._url = url                      # contains the token: never log it
+        self.live = live
+        self.cfg = cfg
+        self.stop_event = threading.Event()
+        self.pending = deque()
+        self.subs = {}
+        self.sub_lock = threading.Lock()
+        self.ws = None
+        self.failures = 0
+        self.connected = False
+        self.gave_up = False
+
+    def subscribe(self, segment, security_id, mode):
+        key = (segment, str(security_id))
+        with self.sub_lock:
+            if self.subs.get(key) == mode:
+                return
+            self.subs[key] = mode
+            self.pending.append((mode, [key]))
+
+    def _sub_messages(self, mode, keys):
+        raise NotImplementedError
+
+    def _handle(self, msg, recv):
+        raise NotImplementedError
+
+    def _on_state(self, connected):
+        pass
+
+    def run(self):
+        from websockets.sync.client import connect
+        backoff = 1.0
+        while not self.stop_event.is_set():
+            try:
+                self.ws = connect(self._url, open_timeout=10, close_timeout=2, ping_interval=None,
+                                  max_size=2 ** 22, max_queue=4096, compression=None)
+                self.connected = True
+                self._on_state(True)
+                log.info("%s connected", self.name_)
+                with self.sub_lock:
+                    groups = {}
+                    for key, mode in self.subs.items():
+                        groups.setdefault(mode, []).append(key)
+                    self.pending.clear()
+                for mode, keys in groups.items():
+                    for m in self._sub_messages(mode, keys):
+                        self.ws.send(m)
+                backoff = 1.0
+                last_msg = time.monotonic()
+                while not self.stop_event.is_set():
+                    with self.sub_lock:
+                        todo = list(self.pending)
+                        self.pending.clear()
+                    for mode, keys in todo:
+                        for m in self._sub_messages(mode, keys):
+                            self.ws.send(m)
+                    try:
+                        msg = self.ws.recv(timeout=1.0)
+                    except TimeoutError:
+                        if time.monotonic() - last_msg > float(self.cfg.WS_STALE_SECONDS) and self._market_open():
+                            raise ConnectionError("no data for %ss" % self.cfg.WS_STALE_SECONDS)
+                        continue
+                    last_msg = time.monotonic()
+                    if isinstance(msg, (bytes, bytearray)):
+                        self._handle(bytes(msg), self.live.clock.ts())
+                    if self._fatal():
+                        raise ConnectionAbortedError("fatal disconnect")
+            except Exception as e:
+                self.failures += 1
+                if self.connected:
+                    log.warning("%s disconnected: %s", self.name_, e)
+                else:
+                    log.warning("%s connect failed (%d): %s", self.name_, self.failures, type(e).__name__)
+            finally:
+                self.connected = False
+                self._on_state(False)
+                try:
+                    if self.ws is not None:
+                        self.ws.close()
+                except Exception:
+                    pass
+                self.ws = None
+            if self._fatal() or self._give_up():
+                self.gave_up = True
+                log.error("%s stopped (fatal=%s failures=%d)", self.name_, self.live.fatal, self.failures)
+                return
+            self.stop_event.wait(backoff)
+            backoff = min(backoff * 2, 30.0)
+
+    def _market_open(self):
+        return True
+
+    def _fatal(self):
+        return False
+
+    def _give_up(self):
+        return False
+
+    def stop(self):
+        self.stop_event.set()
+        try:
+            if self.ws is not None:
+                self.ws.close()
+        except Exception:
+            pass
+
+
+class MarketFeed(_WSClient):
+    name_ = "market-feed"
+
+    def __init__(self, client_id, token, live, cfg, market_open_fn=None):
+        url = "wss://api-feed.dhan.co?version=2&token=%s&clientId=%s&authType=2" % (token, client_id)
+        super().__init__(url, live, cfg)
+        self.market_open_fn = market_open_fn
+
+    def _sub_messages(self, mode, keys):
+        for i in range(0, len(keys), 100):
+            chunk = keys[i:i + 100]
+            yield json.dumps({"RequestCode": int(mode), "InstrumentCount": len(chunk),
+                              "InstrumentList": [{"ExchangeSegment": s, "SecurityId": sid} for s, sid in chunk]})
+
+    def _handle(self, msg, recv):
+        self.live.on_market_packets(parse_market_feed(msg), recv)
+
+    def _on_state(self, connected):
+        self.live.on_connected(connected)
+
+    def _market_open(self):
+        return self.market_open_fn() if self.market_open_fn else True
+
+    def _fatal(self):
+        return self.live.fatal is not None
+
+
+class Depth20Feed(_WSClient):
+    name_ = "depth20-feed"
+
+    def __init__(self, client_id, token, live, cfg, market_open_fn=None):
+        url = "wss://depth-api-feed.dhan.co/twentydepth?token=%s&clientId=%s&authType=2" % (token, client_id)
+        super().__init__(url, live, cfg)
+        self.market_open_fn = market_open_fn
+        self.received = 0
+
+    def _sub_messages(self, mode, keys):
+        for i in range(0, len(keys), 50):
+            chunk = keys[i:i + 50]
+            yield json.dumps({"RequestCode": 23, "InstrumentCount": len(chunk),
+                              "InstrumentList": [{"ExchangeSegment": s, "SecurityId": sid} for s, sid in chunk]})
+
+    def _handle(self, msg, recv):
+        pk = parse_depth20(msg)
+        self.received += len(pk)
+        self.live.on_depth20_packets(pk, recv)
+
+    def _market_open(self):
+        return self.market_open_fn() if self.market_open_fn else True
+
+    def _give_up(self):
+        # Plan without 20-level depth (or endpoint refusing us): stop after a few
+        # failures without ever receiving data; the 5-level depth is used instead.
+        return self.received == 0 and self.failures >= int(self.cfg.DEPTH20_MAX_FAILURES)
+
+
+# =============================================================================
+# module: kronos_numpy.py
+# =============================================================================
+"""
+kronos_numpy.py - NumPy-only inference port of Kronos (github.com/shiyu-coder/Kronos, MIT).
+
+It reproduces, for inference only, the maths of the vendored reference code in
+model/kronos.py and model/module.py:
+
+  KronosTokenizer.encode(half=True) / decode(half=True)
+  Kronos.decode_s1 / decode_s2 (8 causal RoPE blocks + dependency-aware layer)
+  top-k / top-p sampling (sample_from_logits)
+  auto_regressive_inference + KronosPredictor.predict_batch
+
+Why it exists: Dhan Cloud installs packages only from public PyPI, where the
+Linux torch wheel pulls several GB of CUDA libraries onto a 1 vCPU / 3 GB box.
+This port needs only numpy. tests/test_kronos_equivalence.py checks it against
+the official torch code (token ids identical, logits within ~1e-4).
+
+Speed: predict_batch with the SAME input repeated N times (the strategy's 10
+paths) shares one context. The context is encoded once and every path only
+runs its own new tokens through a key/value cache. With causal attention this
+gives the same numbers as recomputing everything, at a fraction of the cost.
+If the window would slide past max_context, an exact no-cache path is used.
+"""
+
+import json
+import math
+import struct
+
+import numpy as np
+
+F32 = np.float32
+
+_ST_DTYPES = {
+    "F64": "<f8", "F32": "<f4", "F16": "<f2",
+    "I64": "<i8", "I32": "<i4", "I16": "<i2", "I8": "i1",
+    "U8": "u1", "BOOL": "?",
+}
+
+
+# --------------------------------------------------------------------------- #
+# safetensors (tiny reader: 8-byte header length, JSON header, raw tensors)
+# --------------------------------------------------------------------------- #
+def load_safetensors_bytes(buf):
+    """Parse a .safetensors blob held in memory into {name: np.ndarray}."""
+    if len(buf) < 8:
+        raise ValueError("safetensors blob too small")
+    (n,) = struct.unpack_from("<Q", buf, 0)
+    if n <= 0 or 8 + n > len(buf):
+        raise ValueError("bad safetensors header length")
+    header = json.loads(bytes(buf[8:8 + n]).decode("utf-8"))
+    base = 8 + n
+    out = {}
+    for name, info in header.items():
+        if name == "__metadata__":
+            continue
+        dt = info["dtype"]
+        start, end = info["data_offsets"]
+        shape = tuple(info["shape"])
+        if dt == "BF16":
+            raw = np.frombuffer(buf, dtype="<u2", count=(end - start) // 2, offset=base + start)
+            arr = (raw.astype(np.uint32) << 16).view(np.float32)
+        else:
+            if dt not in _ST_DTYPES:
+                raise ValueError("unsupported safetensors dtype %s" % dt)
+            npdt = np.dtype(_ST_DTYPES[dt])
+            arr = np.frombuffer(buf, dtype=npdt, count=(end - start) // npdt.itemsize,
+                                offset=base + start)
+        out[name] = arr.reshape(shape)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# primitives (all float32, matching torch eval-mode semantics)
+# --------------------------------------------------------------------------- #
+def _f32(a):
+    return np.ascontiguousarray(np.asarray(a, dtype=F32))
+
+
+def _rmsnorm(x, w, eps=1e-5):
+    ms = np.mean(x * x, axis=-1, keepdims=True)
+    return (x / np.sqrt(ms + F32(eps))) * w
+
+
+def _silu(x):
+    # x * sigmoid(x), written with tanh so large negatives cannot overflow exp()
+    return x * (F32(0.5) * (F32(1.0) + np.tanh(F32(0.5) * x)))
+
+
+def _softmax(x, axis=-1):
+    m = np.max(x, axis=axis, keepdims=True)
+    m = np.where(np.isfinite(m), m, 0)
+    e = np.exp(x - m)
+    return e / np.sum(e, axis=axis, keepdims=True)
+
+
+def _rot_half(x):
+    h = x.shape[-1] // 2
+    return np.concatenate([-x[..., h:], x[..., :h]], axis=-1)
+
+
+class _RopeTable:
+    def __init__(self, inv_freq, n=1024):
+        self.inv_freq = _f32(inv_freq)
+        self._build(n)
+
+    def _build(self, n):
+        t = np.arange(n, dtype=F32)
+        freqs = np.outer(t, self.inv_freq).astype(F32)
+        emb = np.concatenate([freqs, freqs], axis=-1)
+        self.cos = np.cos(emb).astype(F32)
+        self.sin = np.sin(emb).astype(F32)
+        self.n = n
+
+    def get(self, pos0, length):
+        if pos0 + length > self.n:
+            self._build(max(pos0 + length, 2 * self.n))
+        return self.cos[pos0:pos0 + length], self.sin[pos0:pos0 + length]
+
+
+class _Linear:
+    __slots__ = ("wt", "b")
+
+    def __init__(self, w, b=None):
+        self.wt = _f32(np.asarray(w).T)          # torch Linear: y = x @ W.T + b
+        self.b = None if b is None else _f32(b)
+
+    def __call__(self, x):
+        y = x @ self.wt
+        if self.b is not None:
+            y = y + self.b
+        return y
+
+
+class _Block:
+    """TransformerBlock: x + Attn(RMSNorm(x)); x + SwiGLU(RMSNorm(x)); causal RoPE attention."""
+
+    def __init__(self, sd, p, n_heads, max_len=1024):
+        g = lambda k: sd[p + k]
+        self.n1 = _f32(g("norm1.weight"))
+        self.n2 = _f32(g("norm2.weight"))
+        wq, wk, wv = g("self_attn.q_proj.weight"), g("self_attn.k_proj.weight"), g("self_attn.v_proj.weight")
+        bq, bk, bv = g("self_attn.q_proj.bias"), g("self_attn.k_proj.bias"), g("self_attn.v_proj.bias")
+        self.d = wq.shape[0]
+        self.h = n_heads
+        self.hd = self.d // n_heads
+        self.qkv = _Linear(np.concatenate([wq, wk, wv], axis=0), np.concatenate([bq, bk, bv], axis=0))
+        self.out = _Linear(g("self_attn.out_proj.weight"), g("self_attn.out_proj.bias"))
+        w1, w3 = g("ffn.w1.weight"), g("ffn.w3.weight")
+        self.ff = w1.shape[0]
+        self.w13 = _Linear(np.concatenate([w1, w3], axis=0))
+        self.w2 = _Linear(g("ffn.w2.weight"))
+        self.rope = _RopeTable(g("self_attn.rotary.inv_freq"), max_len)
+        self.scale = F32(1.0 / math.sqrt(self.hd))
+
+    def forward(self, x, pos0, kp=None, vp=None, kc=None, vc=None):
+        """x: [B, T, d] new tokens at positions pos0..pos0+T-1.
+
+        kp, vp: shared prefix cache [H, P, hd] (visible to every new token).
+        kc, vc: per-path cache [B, H, n, hd] (visible to every new token).
+        New tokens attend causally among themselves.
+        Returns (y, k_new, v_new) with k_new/v_new [B, H, T, hd] (post-RoPE).
+        """
+        B, T, _ = x.shape
+        h, hd = self.h, self.hd
+        a = _rmsnorm(x, self.n1)
+        qkv = self.qkv(a).reshape(B, T, 3, h, hd).transpose(2, 0, 3, 1, 4)  # [3, B, H, T, hd]
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        cos, sin = self.rope.get(pos0, T)
+        q = q * cos + _rot_half(q) * sin
+        k = k * cos + _rot_half(k) * sin
+        q = q * self.scale
+
+        parts_s, parts_v = [], []
+        if kp is not None and kp.shape[1] > 0:
+            parts_s.append(np.matmul(q, np.swapaxes(kp, -1, -2)[None]))      # [B,H,T,P]
+            parts_v.append(("p", vp))
+        if kc is not None and kc.shape[2] > 0:
+            parts_s.append(np.matmul(q, np.swapaxes(kc, -1, -2)))            # [B,H,T,n]
+            parts_v.append(("c", vc))
+        s_new = np.matmul(q, np.swapaxes(k, -1, -2))                          # [B,H,T,T]
+        if T > 1:
+            mask = np.triu(np.ones((T, T), dtype=bool), 1)
+            s_new = np.where(mask, F32(-np.inf), s_new)
+        parts_s.append(s_new)
+        parts_v.append(("n", v))
+        s = np.concatenate(parts_s, axis=-1) if len(parts_s) > 1 else parts_s[0]
+        p = _softmax(s).astype(F32)
+
+        o = None
+        off = 0
+        for kind, vv in parts_v:
+            n = vv.shape[-2]
+            pp = p[..., off:off + n]
+            term = np.matmul(pp, vv[None] if kind == "p" else vv)
+            o = term if o is None else o + term
+            off += n
+        o = o.transpose(0, 2, 1, 3).reshape(B, T, self.d)
+        x = x + self.out(o)
+        hmid = self.w13(_rmsnorm(x, self.n2))
+        x = x + self.w2(_silu(hmid[..., :self.ff]) * hmid[..., self.ff:])
+        return x, k, v
+
+
+class _CrossAttn:
+    """MultiHeadCrossAttentionWithRoPE in eval mode with a 1-token query.
+
+    RoPE there is built for q_len == 1, i.e. position 0, so it is the identity
+    for q and k; attention is non-causal.
+    """
+
+    def __init__(self, sd, p, n_heads):
+        g = lambda k: sd[p + k]
+        self.q = _Linear(g("q_proj.weight"), g("q_proj.bias"))
+        self.k = _Linear(g("k_proj.weight"), g("k_proj.bias"))
+        self.v = _Linear(g("v_proj.weight"), g("v_proj.bias"))
+        self.out = _Linear(g("out_proj.weight"), g("out_proj.bias"))
+        self.d = g("q_proj.weight").shape[0]
+        self.h = n_heads
+        self.hd = self.d // n_heads
+        self.scale = F32(1.0 / math.sqrt(self.hd))
+
+    def kv(self, ctx):
+        """ctx [..., L, d] -> (K, V) each [..., H, L, hd]."""
+        lead = ctx.shape[:-2]
+        L = ctx.shape[-2]
+        k = self.k(ctx).reshape(lead + (L, self.h, self.hd))
+        v = self.v(ctx).reshape(lead + (L, self.h, self.hd))
+        return np.swapaxes(k, -2, -3), np.swapaxes(v, -2, -3)
+
+    def attend(self, query, kp, vp, kc=None, vc=None):
+        """query [B, d]; kp/vp shared [H, P, hd]; kc/vc per path [B, H, n, hd]."""
+        B = query.shape[0]
+        q = (self.q(query) * self.scale).reshape(B, self.h, 1, self.hd)
+        ss = []
+        if kp is not None and kp.shape[-2] > 0:
+            ss.append(np.matmul(q, np.swapaxes(kp, -1, -2)[None]))
+        if kc is not None and kc.shape[-2] > 0:
+            ss.append(np.matmul(q, np.swapaxes(kc, -1, -2)))
+        s = np.concatenate(ss, axis=-1) if len(ss) > 1 else ss[0]
+        p = _softmax(s).astype(F32)
+        o = None
+        off = 0
+        if kp is not None and kp.shape[-2] > 0:
+            n = kp.shape[-2]
+            o = np.matmul(p[..., off:off + n], vp[None])
+            off += n
+        if kc is not None and kc.shape[-2] > 0:
+            n = kc.shape[-2]
+            t = np.matmul(p[..., off:off + n], vc)
+            o = t if o is None else o + t
+        return self.out(o.reshape(B, self.d))
+
+
+# --------------------------------------------------------------------------- #
+# Tokenizer
+# --------------------------------------------------------------------------- #
+class NumpyKronosTokenizer:
+    def __init__(self, sd, cfg, max_len=1024):
+        self.cfg = dict(cfg)
+        self.s1_bits = int(cfg["s1_bits"])
+        self.s2_bits = int(cfg["s2_bits"])
+        self.codebook_dim = self.s1_bits + self.s2_bits
+        nh = int(cfg["n_heads"])
+        self.embed = _Linear(sd["embed.weight"], sd["embed.bias"])
+        self.head = _Linear(sd["head.weight"], sd["head.bias"])
+        self.quant_embed = _Linear(sd["quant_embed.weight"], sd["quant_embed.bias"])
+        self.post_quant_embed = _Linear(sd["post_quant_embed.weight"], sd["post_quant_embed.bias"])
+        self.encoder = [_Block(sd, "encoder.%d." % i, nh, max_len) for i in range(int(cfg["n_enc_layers"]) - 1)]
+        self.decoder = [_Block(sd, "decoder.%d." % i, nh, max_len) for i in range(int(cfg["n_dec_layers"]) - 1)]
+        self.q_scale = F32(1.0 / math.sqrt(self.codebook_dim))
+
+    def encode_half(self, x):
+        """x [L, d_in] normalised+clipped -> (s1_ids [L], s2_ids [L]) int64."""
+        z = self.embed(_f32(x))[None]
+        for blk in self.encoder:
+            z, _, _ = blk.forward(z, 0)
+        z = self.quant_embed(z)[0]                       # [L, codebook]
+        bits = (z > 0).astype(np.int64)                  # sign of the BSQ code
+        w1 = (1 << np.arange(self.s1_bits, dtype=np.int64))
+        w2 = (1 << np.arange(self.s2_bits, dtype=np.int64))
+        s1 = (bits[:, :self.s1_bits] * w1).sum(-1)
+        s2 = (bits[:, self.s1_bits:] * w2).sum(-1)
+        return s1, s2
+
+    def _bits(self, s1, s2):
+        m1 = (1 << np.arange(self.s1_bits, dtype=np.int64))
+        m2 = (1 << np.arange(self.s2_bits, dtype=np.int64))
+        b1 = (np.asarray(s1)[..., None] & m1) != 0
+        b2 = (np.asarray(s2)[..., None] & m2) != 0
+        b = np.concatenate([b1, b2], axis=-1).astype(F32) * F32(2) - F32(1)
+        return b * self.q_scale
+
+    def decode_prefix(self, s1, s2):
+        """Run the decoder on shared tokens [P]; returns per-block (K, V) caches."""
+        z = self.post_quant_embed(self._bits(s1, s2))[None]
+        caches = []
+        for blk in self.decoder:
+            z, k, v = blk.forward(z, 0)
+            caches.append((k[0], v[0]))
+        return caches, self.head(z[0])
+
+    def decode_new(self, s1, s2, pos0, caches):
+        """New tokens [B, T] at positions pos0.. on top of a shared prefix cache."""
+        z = self.post_quant_embed(self._bits(s1, s2))
+        for blk, (kp, vp) in zip(self.decoder, caches):
+            z, _, _ = blk.forward(z, pos0, kp, vp)
+        return self.head(z)                              # [B, T, d_in]
+
+    def decode_full(self, s1, s2):
+        z = self.post_quant_embed(self._bits(s1, s2))[None]
+        for blk in self.decoder:
+            z, _, _ = blk.forward(z, 0)
+        return self.head(z[0])
+
+
+# --------------------------------------------------------------------------- #
+# Kronos model
+# --------------------------------------------------------------------------- #
+class NumpyKronos:
+    def __init__(self, sd, cfg, max_len=1024):
+        self.cfg = dict(cfg)
+        self.d = int(cfg["d_model"])
+        self.s1_bits = int(cfg["s1_bits"])
+        self.s2_bits = int(cfg["s2_bits"])
+        nh = int(cfg["n_heads"])
+        self.emb_s1 = _f32(sd["embedding.emb_s1.weight"])
+        self.emb_s2 = _f32(sd["embedding.emb_s2.weight"])
+        self.fusion = _Linear(sd["embedding.fusion_proj.weight"], sd["embedding.fusion_proj.bias"])
+        self.sqrt_d = F32(math.sqrt(self.d))
+
+        def te(name):
+            for key in ("time_emb.%s.weight" % name, "time_emb.%s.emb.weight" % name):
+                if key in sd:
+                    return _f32(sd[key])
+            raise KeyError("time embedding %s missing" % name)
+
+        self.t_min, self.t_hour, self.t_wd = te("minute_embed"), te("hour_embed"), te("weekday_embed")
+        self.t_day, self.t_mon = te("day_embed"), te("month_embed")
+        self.blocks = [_Block(sd, "transformer.%d." % i, nh, max_len) for i in range(int(cfg["n_layers"]))]
+        self.norm = _f32(sd["norm.weight"])
+        self.dep_norm = _f32(sd["dep_layer.norm.weight"])
+        dep_heads = self.d // (sd["dep_layer.cross_attn.rotary.inv_freq"].shape[0] * 2)
+        self.cross = _CrossAttn(sd, "dep_layer.cross_attn.", dep_heads)
+        self.proj_s1 = _Linear(sd["head.proj_s1.weight"], sd["head.proj_s1.bias"])
+        self.proj_s2 = _Linear(sd["head.proj_s2.weight"], sd["head.proj_s2.bias"])
+
+    def embed(self, s1, s2, stamp):
+        """s1/s2 int [..., L]; stamp [..., L, 5] (minute, hour, weekday, day, month)."""
+        e = np.concatenate([self.emb_s1[s1] * self.sqrt_d, self.emb_s2[s2] * self.sqrt_d], axis=-1)
+        x = self.fusion(e)
+        st = np.asarray(stamp).astype(np.int64)          # torch .long() truncates
+        x = x + (self.t_hour[st[..., 1]] + self.t_wd[st[..., 2]] + self.t_day[st[..., 3]]
+                 + self.t_mon[st[..., 4]] + self.t_min[st[..., 0]])
+        return x.astype(F32)
+
+    def run(self, x, pos0, caches=None):
+        """x [B, T, d]; caches: per block dict(kp, vp, kc, vc) or None. Returns (ctx, new_kv)."""
+        new_kv = []
+        for i, blk in enumerate(self.blocks):
+            c = caches[i] if caches is not None else {}
+            x, k, v = blk.forward(x, pos0, c.get("kp"), c.get("vp"), c.get("kc"), c.get("vc"))
+            new_kv.append((k, v))
+        return _rmsnorm(x, self.norm), new_kv
+
+    def s2_logits(self, ctx_last, s1_ids, kxp, vxp, kxc=None, vxc=None):
+        sib = self.emb_s1[s1_ids]                        # decode_s2: emb_s1 (unscaled)
+        att = self.cross.attend(sib, kxp, vxp, kxc, vxc)
+        x2 = _rmsnorm(ctx_last + att, self.dep_norm)
+        return self.proj_s2(x2)
+
+
+# --------------------------------------------------------------------------- #
+# sampling (same rules as sample_from_logits / top_k_top_p_filtering)
+# --------------------------------------------------------------------------- #
+def sample_tokens(logits, rng, temperature=1.0, top_k=0, top_p=0.9):
+    x = np.asarray(logits, dtype=np.float64) / float(temperature)
+    if x.ndim == 1:
+        x = x[None]
+    if top_k and top_k > 0:
+        k = min(max(int(top_k), 1), x.shape[-1])
+        kth = np.sort(x, axis=-1)[:, -k][:, None]
+        x = np.where(x < kth, -np.inf, x)
+    elif top_p is not None and top_p < 1.0:
+        order = np.argsort(-x, axis=-1, kind="stable")
+        xs = np.take_along_axis(x, order, axis=-1)
+        cum = np.cumsum(_softmax(xs), axis=-1)
+        remove = cum > top_p
+        remove[:, 1:] = remove[:, :-1].copy()
+        remove[:, 0] = False
+        xs = np.where(remove, -np.inf, xs)
+        x = np.empty_like(xs)
+        np.put_along_axis(x, order, xs, axis=-1)
+    p = _softmax(x)
+    c = np.cumsum(p, axis=-1)
+    u = rng.random(x.shape[0])[:, None] * c[:, -1:]
+    idx = (c < u).sum(axis=-1)
+    return np.minimum(idx, x.shape[-1] - 1).astype(np.int64)
+
+
+# --------------------------------------------------------------------------- #
+# predictor
+# --------------------------------------------------------------------------- #
+def calc_time_stamps(ts):
+    """ts: pandas Series/DatetimeIndex -> float32 [L, 5] (minute, hour, weekday, day, month)."""
+    import pandas as pd
+    t = pd.Series(pd.to_datetime(ts)).reset_index(drop=True)
+    return np.stack([t.dt.minute, t.dt.hour, t.dt.weekday, t.dt.day, t.dt.month], axis=1).astype(F32)
+
+
+class NumpyKronosPredictor:
+    """Drop-in for KronosPredictor.predict_batch on CPU without torch."""
+
+    price_cols = ["open", "high", "low", "close"]
+    vol_col = "volume"
+    amt_col = "amount"
+
+    def __init__(self, model, tokenizer, max_context=512, clip=5, seed=None):
+        self.model = model
+        self.tokenizer = tokenizer
+        self.max_context = int(max_context)
+        self.clip = float(clip)
+        self.rng = np.random.default_rng(seed)
+
+    # -- core: N sampled paths from ONE normalised series ------------------- #
+    def generate_paths(self, x_norm, x_stamp, y_stamp, pred_len, n_paths,
+                       T=1.0, top_k=0, top_p=0.9):
+        x = np.clip(_f32(x_norm), -self.clip, self.clip)
+        s1, s2 = self.tokenizer.encode_half(x)
+        P = len(s1)
+        full_stamp = np.concatenate([_f32(x_stamp), _f32(y_stamp)], axis=0)
+        if P + pred_len <= self.max_context:
+            gen1, gen2 = self._paths_cached(s1, s2, full_stamp, P, pred_len, n_paths, T, top_k, top_p)
+            caches, _ = self.tokenizer.decode_prefix(s1, s2)
+            out = self.tokenizer.decode_new(gen1, gen2, P, caches)       # [N, pred_len, 6]
+            return out
+        return self._paths_exact(s1, s2, full_stamp, P, pred_len, n_paths, T, top_k, top_p)
+
+    def _paths_cached(self, s1, s2, full_stamp, P, pred_len, N, T, top_k, top_p):
+        m = self.model
+        x = m.embed(s1[None], s2[None], full_stamp[None, :P])
+        ctx, kv = m.run(x, 0)                                             # ctx [1, P, d]
+        caches = [{"kp": k[0], "vp": v[0], "kc": None, "vc": None} for k, v in kv]
+        kxp, vxp = m.cross.kv(ctx[0])                                     # [H, P, hd]
+        kxc = vxc = None
+        ctx_last = np.repeat(ctx[:, -1], N, axis=0)                       # [N, d]
+        gen1 = np.zeros((N, pred_len), dtype=np.int64)
+        gen2 = np.zeros((N, pred_len), dtype=np.int64)
+        for i in range(pred_len):
+            if i > 0:
+                stamp = np.repeat(full_stamp[None, P + i - 1:P + i], N, axis=0)
+                xi = m.embed(gen1[:, i - 1:i], gen2[:, i - 1:i], stamp)   # [N, 1, d]
+                ci, kvi = m.run(xi, P + i - 1, caches)
+                for c, (k, v) in zip(caches, kvi):
+                    c["kc"] = k if c["kc"] is None else np.concatenate([c["kc"], k], axis=2)
+                    c["vc"] = v if c["vc"] is None else np.concatenate([c["vc"], v], axis=2)
+                ctx_last = ci[:, -1]
+                kn, vn = m.cross.kv(ci)                                   # [N, H, 1, hd]
+                kxc = kn if kxc is None else np.concatenate([kxc, kn], axis=2)
+                vxc = vn if vxc is None else np.concatenate([vxc, vn], axis=2)
+            l1 = m.proj_s1(ctx_last)
+            t1 = sample_tokens(l1, self.rng, T, top_k, top_p)
+            l2 = m.s2_logits(ctx_last, t1, kxp, vxp, kxc, vxc)
+            t2 = sample_tokens(l2, self.rng, T, top_k, top_p)
+            gen1[:, i], gen2[:, i] = t1, t2
+        return gen1, gen2
+
+    def _paths_exact(self, s1, s2, full_stamp, P, pred_len, N, T, top_k, top_p):
+        """Reference-style recompute (used only when the context window slides)."""
+        m = self.model
+        mc = self.max_context
+        outs = []
+        for _ in range(N):
+            t1s, t2s = list(s1), list(s2)
+            for i in range(pred_len):
+                cur = P + i
+                st = max(0, cur - mc)
+                a1 = np.asarray(t1s[st:cur])[None]
+                a2 = np.asarray(t2s[st:cur])[None]
+                ctx, _ = m.run(m.embed(a1, a2, full_stamp[None, st:cur]), 0)
+                kxp, vxp = m.cross.kv(ctx[0])
+                last = ctx[:, -1]
+                n1 = sample_tokens(m.proj_s1(last), self.rng, T, top_k, top_p)
+                n2 = sample_tokens(m.s2_logits(last, n1, kxp, vxp), self.rng, T, top_k, top_p)
+                t1s.append(int(n1[0]))
+                t2s.append(int(n2[0]))
+            tot = P + pred_len
+            st = max(0, tot - mc)
+            z = self.tokenizer.decode_full(np.asarray(t1s[st:tot]), np.asarray(t2s[st:tot]))
+            outs.append(z[-pred_len:])
+        return np.stack(outs, axis=0)
+
+    # -- KronosPredictor.predict_batch-compatible wrapper --------------------- #
+    def _prep(self, df):
+        df = df.copy()
+        if self.vol_col not in df.columns:
+            df[self.vol_col] = 0.0
+            df[self.amt_col] = 0.0
+        if self.amt_col not in df.columns and self.vol_col in df.columns:
+            df[self.amt_col] = df[self.vol_col] * df[self.price_cols].mean(axis=1)
+        cols = self.price_cols + [self.vol_col, self.amt_col]
+        if df[cols].isnull().values.any():
+            raise ValueError("Input DataFrame contains NaN values in price or volume columns.")
+        return df[cols].values.astype(np.float32)
+
+    def predict_batch(self, df_list, x_timestamp_list, y_timestamp_list, pred_len,
+                      T=1.0, top_k=0, top_p=0.9, sample_count=1, verbose=False):
+        import pandas as pd
+        if not (len(df_list) == len(x_timestamp_list) == len(y_timestamp_list)):
+            raise ValueError("df_list, x_timestamp_list, y_timestamp_list must have consistent lengths.")
+        n = len(df_list)
+        sample_count = max(1, int(sample_count))
+        prepared = []
+        for i in range(n):
+            x = self._prep(df_list[i])
+            xs = calc_time_stamps(x_timestamp_list[i])
+            ys = calc_time_stamps(y_timestamp_list[i])
+            if x.shape[0] != xs.shape[0]:
+                raise ValueError("x and x_timestamp lengths differ at index %d" % i)
+            if ys.shape[0] != pred_len:
+                raise ValueError("y_timestamp length must equal pred_len at index %d" % i)
+            prepared.append((x, xs, ys))
+        # group identical series so they share one context (the strategy's 10 paths)
+        groups = []
+        for i, (x, xs, ys) in enumerate(prepared):
+            for g in groups:
+                gx, gxs, gys = prepared[g[0]]
+                if gx.shape == x.shape and np.array_equal(gx, x) and np.array_equal(gxs, xs) \
+                        and np.array_equal(gys, ys):
+                    g.append(i)
+                    break
+            else:
+                groups.append([i])
+        results = [None] * n
+        for g in groups:
+            x, xs, ys = prepared[g[0]]
+            mean, std = np.mean(x, axis=0), np.std(x, axis=0)
+            xn = np.clip((x - mean) / (std + 1e-5), -self.clip, self.clip)
+            raw = self.generate_paths(xn, xs, ys, pred_len, len(g) * sample_count, T, top_k, top_p)
+            raw = raw.reshape(len(g), sample_count, pred_len, raw.shape[-1]).mean(axis=1)
+            for j, idx in enumerate(g):
+                pred = raw[j] * (std + 1e-5) + mean
+                results[idx] = pd.DataFrame(pred, columns=self.price_cols + [self.vol_col, self.amt_col],
+                                            index=y_timestamp_list[idx])
+        return results
+
+
+def build_numpy_predictor(model_sd, model_cfg, tok_sd, tok_cfg, max_context=512, clip=5, seed=None):
+    tok = NumpyKronosTokenizer(tok_sd, tok_cfg)
+    mdl = NumpyKronos(model_sd, model_cfg)
+    return NumpyKronosPredictor(mdl, tok, max_context=max_context, clip=clip, seed=seed)
+
+
+# =============================================================================
+# module: kronos_gate.py
+# =============================================================================
+"""
+kronos_gate.py - S4: Kronos AI final gate (runs only when S1-S3 agree).
+
+* Kronos-small + Kronos-Tokenizer-base, CPU, loaded ONCE at startup.
+* Weights: ./weights first (local runs: tools/run_local.py installs a reader
+  for the folder tools/download_weights.py fills), Hugging Face second, at
+  pinned revisions with SHA-256 checks, read straight into memory. On Dhan
+  Cloud (no filesystem) the weights always come from Hugging Face.
+* Engine: "torch" = the vendored official code (model/) and
+  KronosPredictor.predict_batch; "numpy" = kronos_numpy.py (same maths, no
+  torch, for Dhan Cloud's PyPI-only installs); "auto" = torch if importable.
+* 10 paths = predict_batch with the same input repeated 10 times,
+  sample_count=1, T=1.0, top_p=0.9, 3 future candles. Path direction = predicted
+  close of candle 3 vs the last actual close. PASS if >= 7/10 paths agree with
+  S1-S3 AND the median predicted move is >= 0.10% in that direction.
+* Inference runs in a worker thread: > 60 s -> no trade this candle. A load
+  failure or an inference error disables new trades (positions still managed).
+"""
+
+import concurrent.futures as cf
+import hashlib
+import json
+import logging
+import math
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+import requests
+
+
+log = logging.getLogger("nbcb.kronos")
+
+HF_URL = "https://huggingface.co/%s/resolve/%s/%s"
+
+# Optional hook (local runs only): callable(base_dir, subdir, filename) -> bytes | None.
+# tools/run_local.py sets it; it stays None on Dhan Cloud.
+LOCAL_WEIGHTS_READER = None
+
+
+@dataclass
+class GateResult:
+    ran: bool = False
+    passed: bool = False
+    agree: int = 0
+    total: int = 0
+    up: int = 0
+    down: int = 0
+    median_move_pct: float = float("nan")
+    elapsed: float = 0.0
+    reason: str = ""
+    closes: list = field(default_factory=list)
+
+    def votes(self):
+        return "%d/%d" % (self.agree, self.total) if self.ran else "-"
+
+
+class KronosGate:
+    def __init__(self, cfg, calendar):
+        self.cfg = cfg
+        self.calendar = calendar
+        self.ready = False
+        self.error = "not loaded"
+        self.engine = ""
+        self.predictor = None
+        self.sources = {}
+        self._pool = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="kronos")
+        self._running = None
+
+    # ------------------------------------------------------------------ loading
+    def _http_get(self, url, tries=3):
+        last = None
+        for i in range(tries):
+            try:
+                r = requests.get(url, timeout=(15, 180))
+                if r.status_code == 200:
+                    return r.content
+                last = "HTTP %s" % r.status_code
+            except requests.RequestException as e:
+                last = type(e).__name__
+            time.sleep(2 * (i + 1))
+        raise IOError("download failed (%s): %s" % (last, url))
+
+    def _fetch(self, repo, revision, sha256, subdir):
+        blob = cfg_bytes = None
+        reader = LOCAL_WEIGHTS_READER
+        if reader is not None and self.cfg.KRONOS_WEIGHTS_DIR:
+            blob = reader(self.cfg.KRONOS_WEIGHTS_DIR, subdir, "model.safetensors")
+            cfg_bytes = reader(self.cfg.KRONOS_WEIGHTS_DIR, subdir, "config.json")
+            if blob and cfg_bytes:
+                if sha256 and hashlib.sha256(blob).hexdigest() != sha256:
+                    log.warning("Local %s weights hash mismatch; ignoring the local copy", subdir)
+                    blob = cfg_bytes = None
+                else:
+                    self.sources[subdir] = "local ./%s/%s" % (self.cfg.KRONOS_WEIGHTS_DIR, subdir)
+            else:
+                blob = cfg_bytes = None
+        if blob is None:
+            blob = self._http_get(HF_URL % (repo, revision, "model.safetensors"))
+            got = hashlib.sha256(blob).hexdigest()
+            if sha256 and got != sha256:
+                raise IOError("%s weights SHA-256 mismatch (%s)" % (repo, got[:12]))
+            cfg_bytes = self._http_get(HF_URL % (repo, revision, "config.json"))
+            self.sources[subdir] = "huggingface %s@%s" % (repo, revision[:8])
+        return json.loads(cfg_bytes.decode("utf-8")), blob
+
+    def load(self):
+        c = self.cfg
+        t0 = time.time()
+        try:
+            tok_cfg, tok_blob = self._fetch(c.KRONOS_TOKENIZER_REPO, c.KRONOS_TOKENIZER_REVISION,
+                                            c.KRONOS_TOKENIZER_SHA256, "Kronos-Tokenizer-base")
+            mdl_cfg, mdl_blob = self._fetch(c.KRONOS_MODEL_REPO, c.KRONOS_MODEL_REVISION,
+                                            c.KRONOS_MODEL_SHA256, "Kronos-small")
+            engine = str(c.KRONOS_ENGINE).lower()
+            if engine in ("auto", "torch"):
+                try:
+                    self._build_torch(tok_cfg, tok_blob, mdl_cfg, mdl_blob)
+                except ImportError as e:
+                    if engine == "torch":
+                        raise
+                    log.info("torch/vendored model not importable (%s); using the NumPy engine", e)
+            if self.predictor is None:
+                tsd = load_safetensors_bytes(tok_blob)
+                msd = load_safetensors_bytes(mdl_blob)
+                self.predictor = build_numpy_predictor(msd, mdl_cfg, tsd, tok_cfg, max_context=c.KRONOS_MAX_CONTEXT,
+                                                       clip=c.KRONOS_CLIP, seed=c.KRONOS_SEED)
+                self.engine = "numpy"
+            self.ready = True
+            self.error = ""
+            log.info("Kronos ready: engine=%s tokenizer=[%s] model=[%s] in %.1fs", self.engine,
+                     self.sources.get("Kronos-Tokenizer-base"), self.sources.get("Kronos-small"), time.time() - t0)
+        except Exception as e:
+            self.ready = False
+            self.error = "%s: %s" % (type(e).__name__, e)
+            log.critical("Kronos LOAD FAILED (%s). NO NEW TRADES; open positions are still managed.", self.error)
+        return self.ready
+
+    def _build_torch(self, tok_cfg, tok_blob, mdl_cfg, mdl_blob):
+        import torch
+        from model import Kronos, KronosPredictor, KronosTokenizer   # vendored official code
+        torch.set_num_threads(max(1, int(self.cfg.KRONOS_TORCH_THREADS)))
+        if self.cfg.KRONOS_SEED is not None:
+            torch.manual_seed(int(self.cfg.KRONOS_SEED))
+
+        def state(blob):
+            return {k: torch.from_numpy(np.array(v)) for k, v in load_safetensors_bytes(blob).items()}
+
+        tok = KronosTokenizer(**tok_cfg)
+        tok.load_state_dict(state(tok_blob), strict=True)
+        tok.train(False)         # inference mode
+        mdl = Kronos(**mdl_cfg)
+        mdl.load_state_dict(state(mdl_blob), strict=True)
+        mdl.train(False)
+        self.predictor = KronosPredictor(mdl, tok, device="cpu", max_context=self.cfg.KRONOS_MAX_CONTEXT,
+                                         clip=self.cfg.KRONOS_CLIP)
+        self.engine = "torch"
+
+    # ---------------------------------------------------------------- inference
+    def _predict(self, x_df, x_ts, y_ts):
+        c = self.cfg
+        n = int(c.KRONOS_PATHS)
+        outs = self.predictor.predict_batch([x_df] * n, [x_ts] * n, [y_ts] * n, pred_len=int(c.KRONOS_PRED_LEN),
+                                            T=float(c.KRONOS_T), top_k=int(c.KRONOS_TOP_K),
+                                            top_p=float(c.KRONOS_TOP_P), sample_count=int(c.KRONOS_SAMPLE_COUNT),
+                                            verbose=False)
+        return [float(o["close"].iloc[int(c.KRONOS_PRED_LEN) - 1]) for o in outs]
+
+    def busy(self):
+        return self._running is not None and not self._running.done()
+
+    def evaluate(self, store, direction):
+        c = self.cfg
+        if not self.ready:
+            return GateResult(reason="Kronos unavailable (%s)" % self.error)
+        if self.busy():
+            return GateResult(reason="Kronos busy (previous inference still running)")
+        lookback = int(c.KRONOS_LOOKBACK)
+        if len(store) < lookback:
+            return GateResult(reason="Kronos needs %d futures candles, have %d" % (lookback, len(store)))
+        x_df, x_ts = store.ohlcv_for_kronos(lookback)
+        if x_df.isnull().values.any() or not np.isfinite(x_df.to_numpy(dtype=float)).all():
+            return GateResult(reason="Kronos input has NaN/inf candles")
+        y_ts = pd.Series(self.calendar.next_candle_starts(x_ts.iloc[-1].to_pydatetime(), int(c.KRONOS_PRED_LEN)))
+        last = float(x_df["close"].iloc[-1])
+        t0 = time.time()
+        fut = self._pool.submit(self._predict, x_df, x_ts, y_ts)
+        self._running = fut
+        try:
+            closes = fut.result(timeout=float(c.KRONOS_TIMEOUT_SECONDS))
+        except cf.TimeoutError:
+            return GateResult(elapsed=time.time() - t0,
+                              reason="Kronos inference > %ss: no trade this candle" % c.KRONOS_TIMEOUT_SECONDS)
+        except Exception as e:
+            self._on_error("%s: %s" % (type(e).__name__, e))
+            return GateResult(elapsed=time.time() - t0, reason="Kronos error: %s" % self.error)
+        elapsed = time.time() - t0
+        arr = np.asarray(closes, dtype=float)
+        if arr.size == 0 or not np.isfinite(arr).all() or last <= 0:
+            self._on_error("non-finite prediction")
+            return GateResult(elapsed=elapsed, reason="Kronos error: non-finite prediction")
+        moves = (arr - last) / last * 100.0
+        up = int((moves > 0).sum())
+        down = int((moves < 0).sum())
+        agree = up if direction > 0 else down
+        med = float(np.median(moves))
+        ok_votes = agree >= int(c.KRONOS_MIN_AGREE)
+        ok_move = direction * med >= float(c.KRONOS_MIN_MEDIAN_MOVE_PCT)
+        passed = ok_votes and ok_move
+        if passed:
+            reason = "PASS"
+        elif not ok_votes:
+            reason = "only %d/%d paths agree" % (agree, arr.size)
+        else:
+            reason = "median move %+.3f%% below %.2f%%" % (med, c.KRONOS_MIN_MEDIAN_MOVE_PCT)
+        return GateResult(True, passed, agree, int(arr.size), up, down, med, elapsed, reason,
+                          [round(x, 2) for x in arr.tolist()])
+
+    def evaluate_either(self, store):
+        """Kronos as the only entry signal: (direction, GateResult). Bullish if enough paths end up
+        with a large enough median rise, bearish for the mirror case, else (0, result)."""
+        c = self.cfg
+        r = self.evaluate(store, +1)
+        if not r.ran or r.passed:
+            return (1 if r.passed else 0), r
+        bear_votes = r.down >= int(c.KRONOS_MIN_AGREE)
+        bear_move = -r.median_move_pct >= float(c.KRONOS_MIN_MEDIAN_MOVE_PCT)
+        if bear_votes and bear_move:
+            return -1, GateResult(True, True, r.down, r.total, r.up, r.down, r.median_move_pct, r.elapsed,
+                                  "PASS", r.closes)
+        r.reason = "no direction: up %d / down %d of %d, median %+.3f%%" % (r.up, r.down, r.total,
+                                                                             r.median_move_pct)
+        return 0, r
+
+    def _on_error(self, msg):
+        log.critical("Kronos inference ERROR (%s)", msg)
+        if self.cfg.KRONOS_ERROR_DISABLES_DAY:
+            self.ready = False
+            self.error = "inference error: %s" % msg
+            log.critical("Kronos disabled for the rest of the run: NO NEW TRADES; positions still managed.")
+
+    def shutdown(self):
+        try:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+
+# =============================================================================
+# module: orders.py
+# =============================================================================
+"""
+orders.py - entry, exchange-side stop-loss, trailing modifications and exits.
+
+STOP_MODE "SL_LIMIT" (default):
+  BUY LIMIT at best ask -> wait <= 10 s -> cancel if unfilled (no chase) ->
+  right after the fill a SELL STOP_LOSS (stop-limit) order goes to the exchange.
+  Trailing = modify that order's trigger/limit. Exit = modify it into a
+  marketable LIMIT (falls back to cancel + fresh SELL LIMIT), chasing the bid.
+STOP_MODE "SUPER_ORDER" (optional):
+  the entry is a Dhan Super Order (LIMIT entry + far target + SL leg); the SL
+  leg is re-priced from the fill and trailed with modify_super_order.
+
+Every SELL is preceded by a positions check (net quantity > 0) so the strategy
+can never go short. DRY_RUN never calls an order endpoint; fills are simulated
+from live quotes and logged as [DRY_RUN].
+"""
+
+import logging
+import time
+from dataclasses import dataclass, field
+
+
+log = logging.getLogger("nbcb.orders")
+
+LIVE = {"TRANSIT", "PENDING", "TRIGGERED", "PART_TRADED", "MODIFIED"}
+DEAD = {"CANCELLED", "REJECTED", "EXPIRED"}
+
+
+@dataclass
+class OrderState:
+    status: str = ""
+    filled: int = 0
+    avg: float = 0.0
+    error: str = ""
+    raw: dict = field(default_factory=dict)
+
+
+@dataclass
+class Position:
+    no: int
+    underlying: str
+    direction: int
+    contract: object
+    qty: int
+    entry_price: float
+    entry_ts: float
+    entry_order_id: str = ""
+    entry_tag: str = ""
+    sl_order_id: str = ""
+    sl_trigger: float = 0.0
+    sl_limit: float = 0.0
+    high_water: float = 0.0
+    be_done: bool = False
+    status: str = "OPEN"
+    exit_price: float = 0.0
+    exit_ts: float = 0.0
+    exit_reason: str = ""
+    mode: str = "SL_LIMIT"
+    last_modify_ts: float = 0.0
+    last_poll_ts: float = 0.0
+    triggered_ts: float = 0.0
+    adopted: bool = False
+
+    @property
+    def side(self):
+        return "CE" if self.direction > 0 else "PE"
+
+    @property
+    def tick(self):
+        return self.contract.tick_size or 0.05
+
+
+def _state(order):
+    if not isinstance(order, dict):
+        return OrderState()
+    try:
+        filled = int(float(order.get("filledQty") or 0))
+    except (TypeError, ValueError):
+        filled = 0
+    try:
+        avg = float(order.get("averageTradedPrice") or 0)
+    except (TypeError, ValueError):
+        avg = 0.0
+    return OrderState(str(order.get("orderStatus") or ""), filled, avg,
+                      str(order.get("omsErrorDescription") or ""), order)
+
+
+class OrderManager:
+    def __init__(self, broker, cfg, clock, live, dry_run, tag_prefix):
+        self.broker = broker
+        self.cfg = cfg
+        self.clock = clock
+        self.live = live
+        self.dry = bool(dry_run)
+        self.prefix = tag_prefix
+        self.seq = 0
+
+    # ---------------------------------------------------------------- helpers
+    def tag(self, kind, no):
+        self.seq += 1
+        t = self.clock.now().strftime("%H%M%S")
+        return ("%s-%s%d-%s-%d" % (self.prefix, kind, no, t, self.seq))[:30]
+
+    def quote(self, contract, max_age=3.0):
+        """(ltp, bid, ask) from the WebSocket if fresh, else Market Quote REST."""
+        q = self.live.quote(contract.security_id) if self.live is not None else None
+        if q is not None and q[3] <= max_age and q[0]:
+            return q[0], q[1], q[2]
+        if self.broker is None:
+            return (q[0], q[1], q[2]) if q else (None, None, None)
+        r = self.broker.quote(contract.segment, [contract.security_id])
+        if not r.ok or contract.security_id not in (r.data or {}):
+            return (q[0], q[1], q[2]) if q else (None, None, None)
+        d = r.data[contract.security_id]
+        depth = d.get("depth") or {}
+        buy = (depth.get("buy") or [{}])[0] or {}
+        sell = (depth.get("sell") or [{}])[0] or {}
+        bid = float(buy.get("price") or 0) or None
+        ask = float(sell.get("price") or 0) or None
+        return float(d.get("last_price") or 0) or None, bid, ask
+
+    def order_state(self, order_id):
+        r = self.broker.order_by_id(order_id)
+        if not r.ok:
+            return None
+        return _state(r.data)
+
+    def wait_order(self, order_id, timeout, done, poll=0.35):
+        """Poll until status in `done` (or timeout). Returns the last OrderState."""
+        end = time.monotonic() + timeout
+        st = OrderState()
+        while True:
+            s = self.order_state(order_id)
+            if s is not None:
+                st = s
+                if st.status in done:
+                    return st
+            if time.monotonic() >= end:
+                return st
+            time.sleep(poll)
+
+    def _resolve_order_id(self, r, tag):
+        if r.ok and isinstance(r.data, dict) and r.data.get("orderId"):
+            return str(r.data["orderId"])
+        if r.kind in ("transient", "unknown", "rate"):
+            for _ in range(4):           # the order may exist although the response was lost
+                time.sleep(0.5)
+                q = self.broker.order_by_tag(tag)
+                if q.ok and isinstance(q.data, dict) and q.data.get("orderId"):
+                    log.warning("Order %s found by correlationId after an unclear response", tag)
+                    return str(q.data["orderId"])
+        return ""
+
+    def net_qty(self, security_id, any_product=False, read_in_dry_run=False):
+        """Net open quantity for a security (None if positions are unavailable).
+
+        Only INTRADAY positions count unless any_product (the pre-entry "existing
+        position" check also counts CNC/MARGIN holdings of the same contract)."""
+        if self.dry and not read_in_dry_run:
+            return None
+        r = self.broker.positions()
+        if not r.ok:
+            return None
+        net = 0
+        for p in r.data or []:
+            if str(p.get("securityId")) != str(security_id):
+                continue
+            if any_product or str(p.get("productType", "INTRADAY")) == "INTRADAY":
+                try:
+                    net += int(float(p.get("netQty") or 0))
+                except (TypeError, ValueError):
+                    pass
+        return net
+
+    def _log_req(self, what, **kw):
+        log.info("ORDER REQUEST %s %s", what, " ".join("%s=%s" % (k, v) for k, v in kw.items()))
+
+    def _log_resp(self, what, r):
+        log.info("ORDER RESPONSE %s ok=%s data=%s err=%s", what, r.ok, r.data if r.ok else "", "" if r.ok else r.short())
+
+    # ------------------------------------------------------------------ entry
+    def enter(self, no, underlying, direction, contract, limit_price, qty, sl_fn):
+        """Place the entry. Returns (Position|None, note). sl_fn(fill_price) -> (trigger|None, note)."""
+        limit_price = round_tick(limit_price, contract.tick_size, "nearest")
+        if str(self.cfg.STOP_MODE).upper() == "SUPER_ORDER":
+            return self._enter_super(no, underlying, direction, contract, limit_price, qty, sl_fn)
+        tag = self.tag("E", no)
+        self._log_req("ENTRY", tag=tag, sym=contract.symbol, sid=contract.security_id, side="BUY", type="LIMIT",
+                      qty=qty, price=limit_price, product="INTRADAY", dry_run=self.dry)
+        if self.dry:
+            log.info("[DRY_RUN] SIMULATED FILL entry %s qty=%d @ %.2f", contract.symbol, qty, limit_price)
+            pos = Position(no, underlying, direction, contract, qty, limit_price, self.clock.ts(),
+                           "DRY-" + tag, tag, high_water=limit_price)
+            return pos, "dry-run fill"
+        r = self.broker.place_order(security_id=contract.security_id, exchange_segment="NSE_FNO",
+                                    transaction_type="BUY", quantity=int(qty), order_type="LIMIT",
+                                    product_type="INTRADAY", price=float(limit_price), trigger_price=0,
+                                    validity="DAY", tag=tag)
+        self._log_resp("ENTRY", r)
+        oid = self._resolve_order_id(r, tag)
+        if not oid:
+            return None, "entry not placed: %s" % r.short()
+        st = self.wait_order(oid, float(self.cfg.ENTRY_FILL_TIMEOUT_SECONDS), {"TRADED"} | DEAD)
+        if st.status != "TRADED" and st.status not in DEAD:
+            log.info("Entry %s not filled in %ss (status %s): cancelling, no chase", oid,
+                     self.cfg.ENTRY_FILL_TIMEOUT_SECONDS, st.status)
+            c = self.broker.cancel_order(oid)
+            self._log_resp("CANCEL ENTRY", c)
+            st = self.wait_order(oid, 6.0, {"TRADED"} | DEAD)
+        log.info("ENTRY RESULT order=%s status=%s filled=%d avg=%.2f %s", oid, st.status, st.filled, st.avg,
+                 st.error)
+        if st.filled <= 0:
+            return None, "entry %s (%s)" % (st.status or "unknown", st.error or "not filled")
+        fill = st.avg if st.avg > 0 else limit_price
+        pos = Position(no, underlying, direction, contract, int(st.filled), fill, self.clock.ts(), oid, tag,
+                       high_water=fill)
+        if st.status != "TRADED":
+            log.warning("Partial entry fill %d/%d; managing the filled quantity", st.filled, qty)
+        return pos, "filled %d @ %.2f" % (st.filled, fill)
+
+    # ------------------------------------------------------------------- stops
+    def place_stop(self, pos):
+        """Exchange-side SELL stop-limit for the whole position. Returns 'OK', 'BREACHED' or 'FAILED'."""
+        if pos.mode == "SUPER_ORDER":
+            return self._super_modify_sl(pos, pos.sl_trigger)
+        ltp, bid, _ = self.quote(pos.contract)
+        ref = bid or ltp
+        if ref and pos.sl_trigger >= ref:
+            log.warning("SL trigger %.2f already at/above market %.2f: stop is breached", pos.sl_trigger, ref)
+            return "BREACHED"
+        limit = stop_limit_price(pos.sl_trigger, pos.tick, self.cfg)
+        tag = self.tag("S", pos.no)
+        self._log_req("STOP", tag=tag, sym=pos.contract.symbol, side="SELL", type="STOP_LOSS", qty=pos.qty,
+                      trigger=pos.sl_trigger, price=limit, dry_run=self.dry)
+        if self.dry:
+            pos.sl_order_id, pos.sl_limit = "DRY-" + tag, limit
+            return "OK"
+        for attempt in range(2):
+            r = self.broker.place_order(security_id=pos.contract.security_id, exchange_segment="NSE_FNO",
+                                        transaction_type="SELL", quantity=int(pos.qty), order_type="STOP_LOSS",
+                                        product_type="INTRADAY", price=float(limit),
+                                        trigger_price=float(pos.sl_trigger), validity="DAY", tag=tag)
+            self._log_resp("STOP", r)
+            oid = self._resolve_order_id(r, tag)
+            if oid:
+                st = self.wait_order(oid, 4.0, {"PENDING", "TRIGGERED", "TRADED", "PART_TRADED"} | DEAD)
+                if st.status not in DEAD:
+                    pos.sl_order_id, pos.sl_limit = oid, limit
+                    log.info("STOP LIVE order=%s status=%s trigger=%.2f limit=%.2f", oid, st.status,
+                             pos.sl_trigger, limit)
+                    return "OK"
+                log.error("STOP order %s %s: %s", oid, st.status, st.error)
+            tag = self.tag("S", pos.no)
+            time.sleep(0.3)
+        return "FAILED"
+
+    def modify_stop(self, pos, new_trigger):
+        if pos.mode == "SUPER_ORDER":
+            ok = self._super_modify_sl(pos, new_trigger) == "OK"
+            return ok
+        ltp, bid, _ = self.quote(pos.contract)
+        ref = bid or ltp
+        if ref and new_trigger >= ref - pos.tick:
+            log.info("Skip SL modify to %.2f: market %.2f too close", new_trigger, ref)
+            return False
+        limit = stop_limit_price(new_trigger, pos.tick, self.cfg)
+        self._log_req("MODIFY STOP", order=pos.sl_order_id, trigger=new_trigger, price=limit, dry_run=self.dry)
+        if self.dry:
+            pos.sl_trigger, pos.sl_limit = new_trigger, limit
+            return True
+        r = self.broker.modify_order(pos.sl_order_id, "STOP_LOSS", pos.qty, limit, new_trigger)
+        self._log_resp("MODIFY STOP", r)
+        if r.ok:
+            pos.sl_trigger, pos.sl_limit = new_trigger, limit
+            return True
+        return False
+
+    def poll_stop(self, pos):
+        """'OPEN', 'STOPPED' (exit price recorded), 'TRIGGERED' (stop-limit triggered, not yet
+        filled) or 'MISSING' (no live stop order)."""
+        if self.dry:
+            ltp, bid, _ = self.quote(pos.contract, max_age=10)
+            if ltp and ltp <= pos.sl_trigger:
+                if pos.mode == "SUPER_ORDER" or ltp >= pos.sl_limit:
+                    px = min(ltp, pos.sl_trigger)
+                    log.info("[DRY_RUN] SIMULATED STOP FILL %s @ %.2f (ltp %.2f)", pos.contract.symbol, px, ltp)
+                    pos.exit_price, pos.exit_ts = px, self.clock.ts()
+                    return "STOPPED"
+                return "TRIGGERED"        # gapped below the stop-limit price: not filled
+            return "OPEN"
+        if pos.mode == "SUPER_ORDER":
+            return self._super_poll(pos)
+        if not pos.sl_order_id:
+            return "MISSING"
+        st = self.order_state(pos.sl_order_id)
+        if st is None:
+            return "OPEN"
+        if st.status == "TRADED":
+            pos.exit_price = st.avg or pos.sl_limit
+            pos.exit_ts = self.clock.ts()
+            log.info("STOP FILLED order=%s avg=%.2f", pos.sl_order_id, pos.exit_price)
+            return "STOPPED"
+        if st.status in DEAD:
+            log.error("Stop order %s is %s (%s)", pos.sl_order_id, st.status, st.error)
+            return "MISSING"
+        if st.status in ("TRIGGERED", "PART_TRADED"):
+            return "TRIGGERED"
+        return "OPEN"
+
+    # -------------------------------------------------------------------- exit
+    def _exit_px(self, pos, attempt):
+        ltp, bid, _ = self.quote(pos.contract, max_age=2.0)
+        if bid:
+            px = bid - attempt * pos.tick * max(1, attempt)
+        elif ltp:
+            px = ltp * (1 - 0.005 * (attempt + 1))
+        else:
+            px = (pos.sl_limit or pos.entry_price * 0.5)
+        return max(pos.tick, round_tick(px, pos.tick, "down")), ltp
+
+    def exit(self, pos, reason):
+        """Close the position. Returns True when flat (exit price recorded on pos)."""
+        pos.status = "EXITING"
+        pos.exit_reason = reason
+        log.info("EXIT START %s reason=%s qty=%d", pos.contract.symbol, reason, pos.qty)
+        if self.dry:
+            px, ltp = self._exit_px(pos, 0)
+            pos.exit_price, pos.exit_ts = px, self.clock.ts()
+            log.info("[DRY_RUN] SIMULATED EXIT %s qty=%d @ %.2f (ltp %s)", pos.contract.symbol, pos.qty, px, ltp)
+            return True
+        if pos.mode == "SUPER_ORDER":
+            if self._super_exit(pos):
+                return True
+        else:
+            st = self.order_state(pos.sl_order_id) if pos.sl_order_id else None
+            if st is not None and st.status == "TRADED":
+                pos.exit_price, pos.exit_ts = st.avg or pos.sl_limit, self.clock.ts()
+                log.info("EXIT: stop already filled @ %.2f", pos.exit_price)
+                return True
+            if st is not None and st.status in LIVE:
+                for attempt in range(int(self.cfg.EXIT_MAX_ATTEMPTS)):
+                    px, _ = self._exit_px(pos, attempt)
+                    self._log_req("EXIT VIA STOP->LIMIT", order=pos.sl_order_id, price=px, attempt=attempt)
+                    r = self.broker.modify_order(pos.sl_order_id, "LIMIT", pos.qty, px, 0)
+                    self._log_resp("EXIT MODIFY", r)
+                    if not r.ok:
+                        st = self.order_state(pos.sl_order_id) or st
+                        if st.status == "TRADED":
+                            pos.exit_price, pos.exit_ts = st.avg or pos.sl_limit, self.clock.ts()
+                            log.info("EXIT: stop filled @ %.2f while converting", pos.exit_price)
+                            return True
+                        break                      # cannot convert: cancel it and sell fresh
+                    st = self.wait_order(pos.sl_order_id, float(self.cfg.EXIT_CHASE_SECONDS), {"TRADED"} | DEAD)
+                    if st.status == "TRADED":
+                        pos.exit_price, pos.exit_ts = st.avg or px, self.clock.ts()
+                        log.info("EXIT FILLED order=%s avg=%.2f", pos.sl_order_id, pos.exit_price)
+                        return True
+                    if st.status in DEAD:
+                        break
+                if st.status not in DEAD:
+                    c = self.broker.cancel_order(pos.sl_order_id)
+                    self._log_resp("CANCEL STOP", c)
+                    st = self.wait_order(pos.sl_order_id, 5.0, {"TRADED"} | DEAD)
+                    if st.status == "TRADED":
+                        pos.exit_price, pos.exit_ts = st.avg, self.clock.ts()
+                        return True
+            elif st is None and pos.sl_order_id:
+                # status unknown: cancel the stop anyway so a fresh SELL can never double up
+                c = self.broker.cancel_order(pos.sl_order_id)
+                self._log_resp("CANCEL STOP (status unknown)", c)
+                st = self.wait_order(pos.sl_order_id, 4.0, {"TRADED"} | DEAD)
+                if st.status == "TRADED":
+                    pos.exit_price, pos.exit_ts = st.avg or pos.sl_limit, self.clock.ts()
+                    return True
+        return self._sell_flat(pos)
+
+    def _sell_flat(self, pos):
+        """Fresh SELL LIMIT for whatever is still open, chasing the bid. Never sells more than net qty."""
+        net = self.net_qty(pos.contract.security_id)
+        if net is None:
+            time.sleep(1.0)
+            net = self.net_qty(pos.contract.security_id)
+        if net is None:
+            log.critical("EXIT BLOCKED: positions API unavailable; will retry")
+            pos.status = "OPEN"
+            return False
+        if net <= 0:
+            log.info("EXIT: already flat (net qty %d)", net)
+            if not pos.exit_price:
+                ltp, bid, _ = self.quote(pos.contract)
+                pos.exit_price = bid or ltp or pos.sl_limit
+            pos.exit_ts = self.clock.ts()
+            return True
+        tag = self.tag("X", pos.no)
+        oid = ""
+        for attempt in range(int(self.cfg.EXIT_MAX_ATTEMPTS)):
+            px, _ = self._exit_px(pos, attempt)
+            if not oid:
+                self._log_req("EXIT SELL", tag=tag, sym=pos.contract.symbol, qty=net, price=px)
+                r = self.broker.place_order(security_id=pos.contract.security_id, exchange_segment="NSE_FNO",
+                                            transaction_type="SELL", quantity=int(net), order_type="LIMIT",
+                                            product_type="INTRADAY", price=float(px), trigger_price=0,
+                                            validity="DAY", tag=tag)
+                self._log_resp("EXIT SELL", r)
+                oid = self._resolve_order_id(r, tag)
+                if not oid:
+                    time.sleep(0.5)
+                    continue
+            else:
+                r = self.broker.modify_order(oid, "LIMIT", net, px, 0)
+                self._log_resp("EXIT CHASE", r)
+            st = self.wait_order(oid, float(self.cfg.EXIT_CHASE_SECONDS), {"TRADED"} | DEAD)
+            if st.status == "TRADED":
+                pos.exit_price, pos.exit_ts = st.avg or px, self.clock.ts()
+                log.info("EXIT FILLED order=%s avg=%.2f", oid, pos.exit_price)
+                return True
+            if st.status in DEAD:
+                oid = ""
+                tag = self.tag("X", pos.no)
+                n2 = self.net_qty(pos.contract.security_id)
+                if n2 is not None and n2 <= 0:
+                    pos.exit_ts = self.clock.ts()
+                    return True
+                net = n2 or net
+        log.critical("EXIT NOT CONFIRMED for %s after %d attempts", pos.contract.symbol, self.cfg.EXIT_MAX_ATTEMPTS)
+        pos.status = "OPEN"
+        return False
+
+    def cancel_stop(self, pos):
+        if self.dry or not pos.sl_order_id or pos.mode == "SUPER_ORDER":
+            return
+        st = self.order_state(pos.sl_order_id)
+        if st is not None and st.status in LIVE:
+            r = self.broker.cancel_order(pos.sl_order_id)
+            self._log_resp("CANCEL ORPHAN STOP", r)
+
+    # ------------------------------------------------------------ super order
+    def _enter_super(self, no, underlying, direction, contract, limit_price, qty, sl_fn):
+        tag = self.tag("E", no)
+        sl0, note = sl_fn(limit_price)
+        if sl0 is None:
+            return None, note
+        target = round_tick(limit_price * (1 + float(self.cfg.SUPER_ORDER_TARGET_PCT) / 100.0), contract.tick_size,
+                            "down")
+        self._log_req("SUPER ENTRY", tag=tag, sym=contract.symbol, qty=qty, price=limit_price, target=target,
+                      sl=sl0, dry_run=self.dry)
+        if self.dry:
+            pos = Position(no, underlying, direction, contract, qty, limit_price, self.clock.ts(), "DRY-" + tag, tag,
+                           sl_trigger=sl0, high_water=limit_price, mode="SUPER_ORDER")
+            pos.sl_limit = sl0
+            log.info("[DRY_RUN] SIMULATED SUPER ORDER FILL %s qty=%d @ %.2f", contract.symbol, qty, limit_price)
+            return pos, "dry-run fill"
+        r = self.broker.place_super_order(security_id=contract.security_id, exchange_segment="NSE_FNO",
+                                          transaction_type="BUY", quantity=int(qty), order_type="LIMIT",
+                                          product_type="INTRADAY", price=float(limit_price),
+                                          targetPrice=float(target), stopLossPrice=float(sl0), trailingJump=0.0,
+                                          tag=tag)
+        self._log_resp("SUPER ENTRY", r)
+        oid = self._resolve_order_id(r, tag)
+        if not oid:
+            return None, "super order not placed: %s" % r.short()
+        st = self.wait_order(oid, float(self.cfg.ENTRY_FILL_TIMEOUT_SECONDS), {"TRADED", "CLOSED"} | DEAD)
+        if st.status not in ("TRADED", "CLOSED") and st.status not in DEAD:
+            c = self.broker.cancel_super_order(oid, "ENTRY_LEG")
+            self._log_resp("CANCEL SUPER ENTRY", c)
+            st = self.wait_order(oid, 6.0, {"TRADED", "CLOSED"} | DEAD)
+        if st.filled <= 0:
+            return None, "super entry %s (%s)" % (st.status or "unknown", st.error or "not filled")
+        fill = st.avg if st.avg > 0 else limit_price
+        pos = Position(no, underlying, direction, contract, int(st.filled), fill, self.clock.ts(), oid, tag,
+                       high_water=fill, mode="SUPER_ORDER")
+        pos.sl_order_id = oid
+        pos.sl_trigger = pos.sl_limit = sl0
+        return pos, "filled %d @ %.2f (super order)" % (st.filled, fill)
+
+    def _super_modify_sl(self, pos, trigger):
+        self._log_req("SUPER SL", order=pos.entry_order_id, stopLossPrice=trigger, dry_run=self.dry)
+        if self.dry:
+            pos.sl_trigger = pos.sl_limit = trigger
+            return "OK"
+        r = self.broker.modify_super_order(pos.entry_order_id, "STOP_LOSS_LEG", order_type="LIMIT",
+                                           stopLossPrice=float(trigger), trailingJump=0.0)
+        self._log_resp("SUPER SL", r)
+        if r.ok:
+            pos.sl_trigger = pos.sl_limit = trigger
+            return "OK"
+        return "FAILED"
+
+    def _super_legs(self, pos):
+        r = self.broker.super_order_list()
+        if not r.ok or not isinstance(r.data, list):
+            return None
+        for so in r.data:
+            if str(so.get("orderId")) == str(pos.entry_order_id):
+                return {leg.get("legName"): leg for leg in (so.get("legDetails") or [])}
+        return None
+
+    def _super_poll(self, pos):
+        legs = self._super_legs(pos)
+        if legs is None:
+            return "OPEN"
+        for name in ("STOP_LOSS_LEG", "TARGET_LEG"):
+            leg = legs.get(name) or {}
+            if leg.get("orderStatus") == "TRADED":
+                net = self.net_qty(pos.contract.security_id)
+                if net is not None and net <= 0:
+                    pos.exit_price = float(leg.get("averageTradedPrice") or 0) or float(leg.get("price") or 0) \
+                        or float(leg.get("triggerPrice") or 0) or pos.sl_trigger
+                    pos.exit_ts = self.clock.ts()
+                    log.info("SUPER ORDER %s filled; exit ~%.2f", name, pos.exit_price)
+                    return "STOPPED"
+        sl = legs.get("STOP_LOSS_LEG") or {}
+        if sl.get("orderStatus") in DEAD:
+            return "MISSING"
+        return "OPEN"
+
+    def _super_exit(self, pos):
+        for attempt in range(int(self.cfg.EXIT_MAX_ATTEMPTS)):
+            px, _ = self._exit_px(pos, attempt)
+            r = self.broker.modify_super_order(pos.entry_order_id, "TARGET_LEG", order_type="LIMIT",
+                                               targetPrice=float(px))
+            self._log_resp("SUPER EXIT (target->%.2f)" % px, r)
+            time.sleep(float(self.cfg.EXIT_CHASE_SECONDS))
+            net = self.net_qty(pos.contract.security_id)
+            if net is not None and net <= 0:
+                pos.exit_price, pos.exit_ts = px, self.clock.ts()
+                return True
+        for leg in ("TARGET_LEG", "STOP_LOSS_LEG"):
+            r = self.broker.cancel_super_order(pos.entry_order_id, leg)
+            self._log_resp("SUPER CANCEL %s" % leg, r)
+        return False
+
+
+# =============================================================================
+# module: main.py (strategy)
+# =============================================================================
+
+class _ThisModule:
+    """Stands in for the former `data` (D) and `signals` (S) modules: looks names up in this file."""
+
+    def __getattr__(self, name):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+D = S = _ThisModule()
+
+
+import json
+import logging
+import math
+import signal
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+import numpy as np
+import requests
+
+
+log = logging.getLogger("nbcb")
+FALSE_WORDS = {"false", "0", "no", "off", "disable", "disabled", "stop", "n"}
+TRUE_WORDS = {"true", "1", "yes", "on", "enable", "enabled", "y"}
+
+
+# ----------------------------------------------------------------------------- helpers
+def resolve_var(raw):
+    """Value of a Dhan Cloud variable placeholder, or None if it was not substituted / empty."""
+    s = str(raw or "").strip()
+    if not s or (s.startswith("{" + "{") and s.endswith("}" + "}")) or s.lower() in ("none", "null"):
+        return None
+    return s
+
+
+def as_bool(raw):
+    s = resolve_var(raw)
+    if s is None:
+        return None
+    s = s.lower()
+    if s in TRUE_WORDS:
+        return True
+    if s in FALSE_WORDS:
+        return False
+    return None
+
+
+def build_config(overrides=None):
+    """The CONFIG block above as an object (overrides: dict of the same names, for tests/local runs)."""
+    g = globals()
+    cfg = {k: g[k] for k in _CONFIG_KEYS}
+    unknown = sorted(set(overrides or {}) - set(cfg))
+    if unknown:
+        raise KeyError("unknown config override(s): %s" % ", ".join(unknown))
+    cfg.update(overrides or {})
+    return SimpleNamespace(**cfg)
+
+
+class ISTFormatter(logging.Formatter):
+    def formatTime(self, record, datefmt=None):
+        return datetime.fromtimestamp(record.created, D.IST).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def setup_logging():
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+    root = logging.getLogger()
+    for h in list(root.handlers):
+        root.removeHandler(h)
+    h = logging.StreamHandler(sys.stdout)
+    h.setFormatter(ISTFormatter("%(asctime)s %(levelname)-7s %(name)s | %(message)s"))
+    root.addHandler(h)
+    root.setLevel(logging.INFO)
+    for noisy in ("websockets", "urllib3", "requests"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def fmt(x, nd=2):
+    if x is None:
+        return "-"
+    try:
+        if isinstance(x, float) and math.isnan(x):
+            return "nan"
+        return ("%." + str(nd) + "f") % float(x)
+    except (TypeError, ValueError):
+        return str(x)
+
+
+@dataclass
+class UState:
+    name: str
+    spot: object
+    fut: object
+    spot_store: object
+    fut_store: object
+    expiry: object = None
+    oi_from_api: bool = False
+    counts: dict = field(default_factory=lambda: {"candles": 0, "s1+": 0, "s1-": 0, "s2+": 0, "s2-": 0,
+                                                  "s3+": 0, "s3-": 0, "aligned": 0, "kronos_run": 0,
+                                                  "kronos_pass": 0, "entries": 0})
+
+
+@dataclass
+class CandleEval:
+    name: str
+    s1: object
+    s2: object
+    s3: object
+    direction: int = 0
+    aligned: bool = False
+    gate: object = None
+    decision: str = "NO TRADE"
+    skip: str = ""
+    data_ok: bool = True
+
+
+# ----------------------------------------------------------------------------- strategy
+class Strategy:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.clock = D.Clock()
+        self.cal = D.Calendar(cfg.NSE_HOLIDAYS, cfg.SESSION_START, cfg.SESSION_END)
+        self.client_id = resolve_var(cfg.CLIENT_ID)
+        self.token = resolve_var(cfg.ACCESS_TOKEN)
+        dv = as_bool(cfg.DRY_RUN_VAR)
+        self.dry = bool(cfg.DRY_RUN) if dv is None else dv
+        self.var_trading = as_bool(cfg.TRADING_ENABLED_VAR)
+        self.kill_url = resolve_var(cfg.KILL_SWITCH_URL_VAR)
+        self.url_enabled = True
+        self.dhan_ks_active = False
+        self.ks_refreshed = 0.0
+        self.live = LiveState(cfg, self.clock)
+        self.broker = None
+        self.master = None
+        self.gate = None
+        self.signals = [str(x).upper() for x in cfg.SIGNALS]
+        unknown = set(self.signals) - {"S1", "S2", "S3", "S4"}
+        if unknown or not self.signals:
+            raise ValueError("SIGNALS must be a non-empty subset of S1, S2, S3, S4 (got %r)" % (cfg.SIGNALS,))
+        self.use_kronos = "S4" in self.signals
+        self.om = None
+        self.u = {}
+        self.position = None
+        self.charges = ChargeModel(cfg)
+        self.risk = DayRisk(cfg, self.charges)
+        self.mfeed = None
+        self.dfeed = None
+        self.stop_flag = False
+        self.today = self.clock.now().date()
+        self.eod_done = False
+        self.last_reconcile_b = 0
+        self.last_pos_check = 0.0
+        self.last_rest_quote = 0.0
+        self.last_health = 0.0
+        self.last_exit_try = 0.0
+        self.closed_checked = False
+
+    # ------------------------------------------------------------------ time
+    def t(self, hhmm, d=None):
+        return D.at(d or self.today, hhmm)
+
+    def market_open(self):
+        now = self.clock.now()
+        return self.t(self.cfg.SESSION_START) <= now <= self.t(self.cfg.SESSION_END)
+
+    # ----------------------------------------------------------------- start
+    def start(self):
+        c = self.cfg
+        log.info("=" * 78)
+        log.info("%s | %s | mode=%s | stop=%s | signals=%s | ema_exit=%s", c.STRATEGY_NAME, self.today,
+                 "DRY_RUN (no orders)" if self.dry else "LIVE", c.STOP_MODE, "+".join(self.signals),
+                 c.EMA_EXIT_MODE)
+        log.info("Variables: TRADING_ENABLED=%s KILL_SWITCH_URL=%s DRY_RUN_VAR=%s CLIENT_ID=%s ACCESS_TOKEN=%s",
+                 {None: "unset(->enabled)", True: "true", False: "false"}[self.var_trading],
+                 "set" if self.kill_url else "unset", {None: "unset", True: "true", False: "false"}[
+                     as_bool(c.DRY_RUN_VAR)], "set" if self.client_id else "MISSING",
+                 "set" if self.token else "MISSING")
+        log.info("Limits: loss cap Rs %.0f, max %d entries/day, %d open, entries %s-%s, square-off %s",
+                 c.DAILY_LOSS_CAP, c.MAX_ENTRIES_PER_DAY, c.MAX_OPEN_POSITIONS, c.ENTRY_START, c.ENTRY_END,
+                 c.SQUARE_OFF_TIME)
+        if not self.cal.is_trading_day(self.today):
+            log.info("Market closed today (weekend/NSE holiday). Nothing to do.")
+            return False
+        if self.clock.now() >= self.t(c.SESSION_END):
+            log.info("Market already closed for the day. Nothing to do.")
+            return False
+        if not self.client_id or not self.token:
+            log.critical("CLIENT_ID / ACCESS_TOKEN not available. On Dhan Cloud they are auto-synced Global "
+                         "Variables; for local runs use tools/run_local.py. Stopping.")
+            return False
+
+        from dhanhq import DhanContext, dhanhq
+        self.broker = Broker(dhanhq(DhanContext(self.client_id, self.token)), c)
+        r = self.broker.fund_limits()
+        if not r.ok:
+            log.critical("Dhan API check failed: %s", r.short())
+            if r.kind == "auth":
+                return False
+        else:
+            log.info("Funds: available=%s", fmt(self._available(r.data)))
+        skew = self.clock.calibrate(self.broker.last_http_date)
+        if skew is not None:
+            log.info("Clock vs Dhan server: %+.1fs%s", skew, " (corrected)" if self.clock.offset else "")
+
+        self.master = D.InstrumentMaster(D.download_master(c.INSTRUMENT_MASTER_URL, c.UNDERLYINGS))
+        for name in c.UNDERLYINGS:
+            spot = self.master.spot(name)
+            fut = self.master.futures(name, self.today, c.FUT_ROLL_ON_EXPIRY_DAY)
+            self.u[name] = UState(name, spot, fut, D.CandleStore(name + "-spot"), D.CandleStore(name + "-fut"))
+            log.info("%s: index id=%s | future %s id=%s lot=%d tick=%.2f expiry=%s", name, spot.security_id,
+                     fut.symbol, fut.security_id, fut.lot_size, fut.tick_size, fut.expiry)
+
+        if self.use_kronos:
+            self.gate = KronosGate(c, self.cal)
+            self.gate.load()
+        else:
+            log.info("Kronos not used by this variant (signals=%s)", "+".join(self.signals))
+
+        self.om = OrderManager(self.broker, c, self.clock, self.live, self.dry, c.TAG_PREFIX)
+        self.warmup()
+        self.load_expiries()
+        if not self.dry:
+            self.rebuild_state()
+        self.check_kill_switches(at_start=True)
+        if c.USE_BROKER_PNL_EXIT_BACKSTOP and not self.dry:
+            r = self.broker.set_pnl_exit(10 ** 7, float(c.DAILY_LOSS_CAP))
+            log.info("Broker P&L-exit backstop at -%s: %s", c.DAILY_LOSS_CAP, r.short())
+        self.start_feeds()
+        return True
+
+    @staticmethod
+    def _available(funds):
+        if not isinstance(funds, dict):
+            return None
+        for k in ("availabelBalance", "availableBalance", "available_balance"):
+            if k in funds:
+                try:
+                    return float(funds[k])
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    # ---------------------------------------------------------------- warm-up
+    def warmup(self):
+        c = self.cfg
+        for us in self.u.values():
+            for days in (c.HISTORY_DAYS, c.HISTORY_DAYS_MAX):
+                df, r = D.fetch_history(self.broker, us.fut, "FUTIDX", days, self.today, self.clock.ts(), oi=True)
+                if df is not None:
+                    us.fut_store.merge_api(df)
+                if len(us.fut_store) >= c.KRONOS_LOOKBACK:
+                    break
+            recent = us.fut_store.tail(30)
+            us.oi_from_api = bool(len(recent)) and bool((recent["oi"].fillna(0) > 0).mean() > 0.9)
+            df, r = D.fetch_history(self.broker, us.spot, "INDEX", c.HISTORY_DAYS, self.today, self.clock.ts(),
+                                    oi=False)
+            if df is not None:
+                us.spot_store.merge_api(df)
+            last = us.fut_store.last_start()
+            log.info("%s warm-up: futures %d candles (OI from history API: %s), index %d candles, last %s",
+                     us.name, len(us.fut_store), "yes" if us.oi_from_api else "NO -> live snapshots",
+                     len(us.spot_store), D.ist_from_epoch(last) if last else "-")
+            if len(us.fut_store) < c.KRONOS_LOOKBACK:
+                log.warning("%s: only %d futures candles (< %d): Kronos will skip until enough history",
+                            us.name, len(us.fut_store), c.KRONOS_LOOKBACK)
+
+    def load_expiries(self):
+        for us in self.u.values():
+            r = self.broker.expiry_list(us.spot.security_id, "IDX_I")
+            if r.ok:
+                us.expiry = D.choose_expiry(r.data, self.today)
+            log.info("%s option expiry: %s %s", us.name, us.expiry, "" if r.ok else r.short())
+
+    # --------------------------------------------------------- restart rebuild
+    def rebuild_state(self):
+        c = self.cfg
+        r = self.broker.order_list()
+        if not r.ok:
+            log.error("Order book unavailable for state rebuild: %s", r.short())
+            return
+        orders = r.data or []
+        ours = [o for o in orders if str(o.get("correlationId") or "").startswith(c.TAG_PREFIX + "-")]
+
+        def kind(o):
+            parts = str(o.get("correlationId")).split("-")
+            return parts[1][:1] if len(parts) > 1 and parts[1] else ""
+
+        def num(o):
+            parts = str(o.get("correlationId")).split("-")
+            try:
+                return int(parts[1][1:])
+            except (IndexError, ValueError):
+                return 0
+
+        def filled(o):
+            try:
+                return int(float(o.get("filledQty") or 0))
+            except (TypeError, ValueError):
+                return 0
+
+        entries = [o for o in ours if kind(o) == "E" and o.get("transactionType") == "BUY" and filled(o) > 0]
+        self.risk.entries = len({num(o) for o in entries})
+        sids = {str(o.get("securityId")) for o in entries}
+        for o in ours:
+            if filled(o) > 0:
+                tv = filled(o) * float(o.get("averageTradedPrice") or 0)
+                self.risk.charges += self.charges.order(str(o.get("transactionType")), tv)
+        for o in orders:
+            if str(o.get("securityId")) in sids and o.get("transactionType") == "SELL" and filled(o) > 0:
+                ts = self._order_ts(o)
+                if ts:
+                    self.risk.last_exit_ts = max(self.risk.last_exit_ts, ts)
+        pr = self.broker.positions()
+        if not pr.ok:
+            log.error("Positions unavailable for state rebuild: %s", pr.short())
+            return
+        open_pos = []
+        for p in pr.data or []:
+            sid = str(p.get("securityId"))
+            if sid not in sids:
+                continue
+            try:
+                self.risk.realized_gross += float(p.get("realizedProfit") or 0)
+            except (TypeError, ValueError):
+                pass
+            if int(float(p.get("netQty") or 0)) > 0:
+                open_pos.append(p)
+        log.info("REBUILD: entries today=%d, realised gross=%.2f, est. charges=%.2f, last exit=%s, open=%d",
+                 self.risk.entries, self.risk.realized_gross, self.risk.charges,
+                 D.ist_from_epoch(self.risk.last_exit_ts) if self.risk.last_exit_ts else "-", len(open_pos))
+        if open_pos:
+            self.adopt_position(open_pos[0], ours, num)
+        if self.risk.loss_cap_hit():
+            self.risk.halt("daily loss cap already reached before restart")
+
+    @staticmethod
+    def _order_ts(o):
+        for k in ("exchangeTime", "updateTime", "createTime"):
+            s = str(o.get(k) or "")
+            try:
+                return D.epoch_from_ist(datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S"))
+            except ValueError:
+                continue
+        return 0.0
+
+    def adopt_position(self, p, ours, num):
+        c = self.cfg
+        sid = str(p.get("securityId"))
+        contract = self.master.by_security(sid)
+        if contract is None or contract.option_type not in ("CE", "PE"):
+            log.error("Open position %s is not a known index option; not adopting", sid)
+            return
+        qty = int(float(p.get("netQty")))
+        entry = float(p.get("buyAvg") or p.get("costPrice") or 0)
+        mine = [o for o in ours if str(o.get("securityId")) == sid]
+        no = max([num(o) for o in mine] or [self.risk.entries or 1])
+        buys = [self._order_ts(o) for o in mine if o.get("transactionType") == "BUY"]
+        pos = Position(no, contract.underlying, 1 if contract.option_type == "CE" else -1, contract, qty, entry,
+                       max(buys) if buys and max(buys) else self.clock.ts(), high_water=entry, adopted=True)
+        if self._adopt_super_order(pos, sid):
+            self.position = pos
+            return
+        live_sl = [o for o in mine if o.get("transactionType") == "SELL" and o.get("orderStatus") in
+                   ("PENDING", "TRIGGERED", "TRANSIT", "PART_TRADED")
+                   and o.get("orderType") in ("STOP_LOSS", "STOP_LOSS_MARKET")]
+        if live_sl:
+            o = sorted(live_sl, key=self._order_ts)[-1]
+            pos.sl_order_id = str(o.get("orderId"))
+            pos.sl_trigger = float(o.get("triggerPrice") or 0)
+            pos.sl_limit = float(o.get("price") or 0)
+            pos.be_done = pos.sl_trigger >= entry
+            log.info("ADOPTED %s qty=%d entry=%.2f with live stop %s trigger=%.2f", contract.symbol, qty, entry,
+                     pos.sl_order_id, pos.sl_trigger)
+        else:
+            trig, dist, note = self.risk.initial_stop(entry, qty, contract.tick_size)
+            if trig is None:
+                trig = D.round_tick(entry * (1 - c.SL_MIN_PCT / 100.0), contract.tick_size, "up")
+            pos.sl_trigger = trig
+            res = self.om.place_stop(pos)
+            log.warning("ADOPTED %s qty=%d entry=%.2f without a live stop -> placed stop %.2f: %s",
+                        contract.symbol, qty, entry, trig, res)
+            if res != "OK":
+                self.position = pos
+                self.close_position("no exchange stop possible after restart (%s)" % res)
+                return
+        self.position = pos
+
+    def _adopt_super_order(self, pos, sid):
+        """In SUPER_ORDER mode the stop is a Super Order leg: adopt it instead of adding a second stop."""
+        if str(self.cfg.STOP_MODE).upper() != "SUPER_ORDER":
+            return False
+        r = self.broker.super_order_list()
+        if not r.ok or not isinstance(r.data, list):
+            return False
+        for so in r.data:
+            if str(so.get("securityId")) != sid or \
+                    not str(so.get("correlationId") or "").startswith(self.cfg.TAG_PREFIX + "-"):
+                continue
+            legs = {leg.get("legName"): leg for leg in (so.get("legDetails") or [])}
+            sl = legs.get("STOP_LOSS_LEG") or {}
+            if sl.get("orderStatus") in ("PENDING", "TRIGGERED", "TRANSIT", "PART_TRADED"):
+                pos.mode = "SUPER_ORDER"
+                pos.entry_order_id = pos.sl_order_id = str(so.get("orderId"))
+                pos.sl_trigger = pos.sl_limit = float(sl.get("price") or sl.get("triggerPrice") or 0)
+                pos.be_done = pos.sl_trigger >= pos.entry_price
+                log.info("ADOPTED %s qty=%d entry=%.2f with Super Order %s stop leg %.2f", pos.contract.symbol,
+                         pos.qty, pos.entry_price, pos.sl_order_id, pos.sl_trigger)
+                return True
+        return False
+
+    # ------------------------------------------------------------------ feeds
+    def start_feeds(self):
+        c = self.cfg
+        for us in self.u.values():
+            self.live.register(us.fut.security_id, "NSE_FNO", flow=True)
+            self.live.register(us.spot.security_id, "IDX_I", flow=False)
+        self.mfeed = MarketFeed(self.client_id, self.token, self.live, c, self.market_open)
+        for us in self.u.values():
+            self.mfeed.subscribe("NSE_FNO", us.fut.security_id, REQ_FULL)
+            self.mfeed.subscribe("IDX_I", us.spot.security_id, REQ_TICKER)
+        if self.position is not None:
+            self.subscribe_option(self.position.contract)
+        self.mfeed.start()
+        if c.USE_20_LEVEL_DEPTH:
+            self.dfeed = Depth20Feed(self.client_id, self.token, self.live, c, self.market_open)
+            for us in self.u.values():
+                self.dfeed.subscribe("NSE_FNO", us.fut.security_id, 23)
+            self.dfeed.start()
+        self.live.start_sampler()
+
+    def subscribe_option(self, contract):
+        self.live.register(contract.security_id, "NSE_FNO", flow=False)
+        if self.mfeed is not None:
+            self.mfeed.subscribe("NSE_FNO", contract.security_id, REQ_FULL)
+
+    # ------------------------------------------------------------------- loop
+    def loop(self):
+        c = self.cfg
+        nb = (math.floor(self.clock.ts() / 300.0) + 1) * 300
+        while not self.stop_flag:
+            ts = self.clock.ts()
+            now = self.clock.now()
+            try:
+                if self.position is not None:
+                    self.manage_position(ts, now)
+                if nb - c.KILL_SWITCH_REFRESH_LEAD_SECONDS <= ts < nb and self.ks_refreshed < nb - 300:
+                    self.refresh_kill_switches()
+                if ts >= nb + c.EVAL_DELAY_SECONDS:
+                    b, nb = nb, (math.floor(ts / 300.0) + 1) * 300
+                    if ts - b < 60:
+                        self.on_candle(b)
+                    else:
+                        log.warning("Skipped stale candle boundary %s", D.ist_from_epoch(b))
+                self.periodic(ts, now)
+            except Exception as e:
+                log.exception("Loop error (continuing): %s", e)
+                time.sleep(1.0)
+            if now >= self.t(c.EOD_SUMMARY_TIME) and not self.eod_done and self.position is None:
+                self.eod_summary()
+                break
+            if now >= self.t(c.SESSION_END):
+                break
+            time.sleep(c.LOOP_SLEEP_SECONDS)
+        if not self.eod_done:
+            self.eod_summary()
+
+    def periodic(self, ts, now):
+        c = self.cfg
+        if self.last_reconcile_b and ts >= self.last_reconcile_b + c.RECONCILE_DELAY_SECONDS:
+            b = self.last_reconcile_b
+            self.last_reconcile_b = 0
+            if self.position is None or self.position.status == "OPEN":
+                self.reconcile_history(b)
+        if ts - self.last_health >= 300:
+            self.last_health = ts
+            parts = []
+            for us in self.u.values():
+                sf = self.live.snapshot(us.fut.security_id) or {}
+                ss = self.live.snapshot(us.spot.security_id) or {}
+                parts.append("%s fut pk=%s spot pk=%s" % (us.name, sf.get("packets"), ss.get("packets")))
+            log.info("HEALTH feed=%s depth20=%s ltt_offset=%s | %s | api calls %s",
+                     "up" if self.live.feed_connected else "DOWN", "on" if self.live.depth20_ok else "off(5-level)",
+                     self.live.ltt_offset, "; ".join(parts), self.broker.calls if self.broker else {})
+        if not self.closed_checked and now >= self.t(c.NO_DATA_CLOSED_AFTER):
+            self.closed_checked = True
+            got = any((self.live.snapshot(us.fut.security_id) or {}).get("packets") for us in self.u.values())
+            todays = any(len(us.fut_store.today_rows(self.today)) for us in self.u.values())
+            if not got and not todays:
+                log.warning("No futures ticks and no candles by %s: treating the market as closed today.",
+                            c.NO_DATA_CLOSED_AFTER)
+                self.stop_flag = True
+        if self.live.fatal and not self.risk.halted:
+            self.risk.halt("market feed fatal disconnect %s" % self.live.fatal)
+        if self.broker is not None and self.broker.auth_failed and not self.risk.halted:
+            self.risk.halt("Dhan authentication failed (token expired?)")
+
+    # ------------------------------------------------------------- per candle
+    def on_candle(self, b):
+        c = self.cfg
+        start = b - 300
+        bt = D.ist_from_epoch(b)
+        if bt <= self.t(c.SESSION_START) or bt > self.t(c.SESSION_END):
+            return
+        t0 = time.time()
+        evals = {name: self.evaluate(us, start) for name, us in self.u.items()}
+
+        # exit rule on the open position's index
+        if self.position is not None and self.position.status == "OPEN":
+            us = self.u.get(self.position.underlying)
+            ev = evals.get(self.position.underlying)
+            if us is not None and ev is not None and ev.data_ok:
+                hit, e9 = S.ema_exit(us.spot_store.closes(), self.position.direction, c.PRICE_EMA_PERIOD,
+                                     c.EMA_EXIT_MODE)
+                if hit:
+                    self.close_position("signal exit: %s closed %s EMA9 %.2f" % (
+                        us.name, "below" if self.position.direction > 0 else "above", e9))
+
+        enabled, why = self.check_kill_switches()
+        if not enabled and self.position is not None:
+            self.close_position("kill switch: %s" % why)
+
+        block = self.risk.entry_block_reason(b, bt.strftime("%H:%M"), 1 if self.position is not None else 0)
+        if not block and not enabled:
+            block = "kill switch: %s" % why
+        if not block and self.use_kronos and (self.gate is None or not self.gate.ready):
+            block = "Kronos unavailable: %s" % (self.gate.error if self.gate else "not loaded")
+        if not block and self.broker.auth_failed:
+            block = "Dhan auth failed"
+
+        cands = [ev for ev in evals.values() if ev.aligned]
+        for ev in evals.values():
+            if not ev.aligned:
+                ev.decision = "NO TRADE"
+                ev.skip = ev.skip or "%s not aligned" % "+".join(s for s in self.signals if s != "S4")
+        winner = None
+        passed = []
+        if cands:
+            if block:
+                for ev in cands:
+                    ev.decision, ev.skip = "SKIP", block
+            elif not self.use_kronos:
+                for ev in cands:
+                    ev.gate = None
+                passed = list(cands)
+            if not block and self.use_kronos:
+                for ev in cands:
+                    us = self.u[ev.name]
+                    us.counts["kronos_run"] += 1
+                    if ev.direction == 0:            # Kronos-only variant: Kronos picks the side
+                        ev.direction, ev.gate = self.gate.evaluate_either(us.fut_store)
+                    else:
+                        ev.gate = self.gate.evaluate(us.fut_store, ev.direction)
+                    if ev.gate.passed:
+                        us.counts["kronos_pass"] += 1
+                    else:
+                        ev.decision, ev.skip = "SKIP", "Kronos: %s" % ev.gate.reason
+                passed = [ev for ev in cands if ev.gate is not None and ev.gate.passed]
+            if not block and passed:
+                order = {n: i for i, n in enumerate(c.TIE_BREAK_ORDER)}
+                passed.sort(key=lambda e: (-(e.gate.agree if e.gate is not None else 0), order.get(e.name, 99)))
+                winner = passed[0]
+                for ev in passed[1:]:
+                    if winner.gate is not None:
+                        why = "other index won (Kronos %s vs %s)" % (ev.gate.votes(), winner.gate.votes())
+                    else:
+                        why = "other index won (tie-break order)"
+                    ev.decision, ev.skip = "SKIP", why
+        if winner is not None:
+            ok, note = self.try_enter(winner)
+            winner.decision = ("ENTER %s" % ("CE" if winner.direction > 0 else "PE")) if ok else "SKIP"
+            winner.skip = "" if ok else note
+        for ev in evals.values():
+            self.log_candle(bt, ev)
+        log.info("candle %s processed in %.2fs", bt.strftime("%H:%M"), time.time() - t0)
+        self.last_reconcile_b = b
+
+    def evaluate(self, us, start):
+        c = self.cfg
+        us.counts["candles"] += 1
+        fut = self.live.close_candle(us.fut.security_id, start)
+        spot = self.live.close_candle(us.spot.security_id, start)
+        ev = CandleEval(us.name, S.Signal(), S.Signal(), S.Signal())
+        # candles built from ticks (official history replaces them ~40 s later)
+        if spot and spot.get("present"):
+            us.spot_store.upsert(start, spot["open"], spot["high"], spot["low"], spot["close"], 0, None, "tick")
+        oi = (fut or {}).get("oi") or None
+        if fut and fut.get("present"):
+            if not oi:
+                oi = self._quote_oi(us)      # OI snapshot from Market Quote at the close
+            us.fut_store.upsert(start, fut["open"], fut["high"], fut["low"], fut["close"], fut["volume"], oi, "tick")
+        if self._missing(us, start):         # feed gap / late start: fill older gaps from history
+            self.reconcile_history(start, quick=True, only=us)
+        if not us.spot_store.has(start) or not us.fut_store.has(start):
+            ev.data_ok = False
+            ev.skip = "candle data unavailable"
+            return ev
+        if self._missing(us, start):
+            ev.data_ok = False
+            ev.skip = "history gap before this candle"
+            return ev
+        fclose = us.fut_store.closes()
+        ev.s1 = S.s1_oi(fclose, us.fut_store.ois(), c.OI_EMA_PERIOD, c.OI_CROSS_LOOKBACK)
+        ev.s2 = S.s2_price(us.spot_store.closes(), c.PRICE_EMA_PERIOD, c.PRICE_CROSS_LOOKBACK, c.WHIPSAW_WINDOW,
+                           c.WHIPSAW_MAX_CROSSES)
+        vwap = (fut or {}).get("atp") or D.session_vwap(us.fut_store, self.today)
+        ev.s3 = S.s3_orderflow(fut, float(fclose[-1]), vwap, c.DELTA_MIN_FRACTION, c.IMBALANCE_BULL,
+                               c.IMBALANCE_BEAR, c.MAX_FEED_GAP_SECONDS, c.MIN_DEPTH_SAMPLES)
+        for key, sig in (("s1", ev.s1), ("s2", ev.s2), ("s3", ev.s3)):
+            if sig.direction > 0:
+                us.counts[key + "+"] += 1
+            elif sig.direction < 0:
+                us.counts[key + "-"] += 1
+        need = [sig for key, sig in (("S1", ev.s1), ("S2", ev.s2), ("S3", ev.s3)) if key in self.signals]
+        if need:
+            d = need[0].direction
+            ev.aligned = d != 0 and all(sig.direction == d for sig in need)
+            ev.direction = d if ev.aligned else 0
+        else:                                    # Kronos only: every complete candle is a candidate
+            ev.aligned, ev.direction = True, 0
+        if ev.aligned:
+            us.counts["aligned"] += 1
+        return ev
+
+    def _needs_prev(self, start):
+        return D.ist_from_epoch(start).time() > D.parse_hhmm(self.cfg.SESSION_START)
+
+    def _missing(self, us, start):
+        """True if this candle, or the one before it (except at the session open), is not in a store."""
+        for store in (us.spot_store, us.fut_store):
+            if not store.has(start) or (self._needs_prev(start) and not store.has(start - 300)):
+                return True
+        return False
+
+    def _quote_oi(self, us):
+        r = self.broker.quote("NSE_FNO", [us.fut.security_id])
+        if r.ok and us.fut.security_id in (r.data or {}):
+            try:
+                return float(r.data[us.fut.security_id].get("oi") or 0) or None
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def reconcile_history(self, b, quick=False, only=None):
+        """Replace tick-built candles with the official ones from the history API (candles before `b`)."""
+        for us in ([only] if only is not None else list(self.u.values())):
+            for contract, store, instr, oi in ((us.fut, us.fut_store, "FUTIDX", True),
+                                               (us.spot, us.spot_store, "INDEX", False)):
+                df, r = D.fetch_history(self.broker, contract, instr, 1 if quick else 3, self.today,
+                                        self.clock.ts(), oi=oi)
+                if df is not None and len(df):
+                    store.merge_api(df[df.index < b])
+                elif r is not None and not r.ok:
+                    log.warning("history refresh %s: %s", contract.symbol, r.short())
+
+    def log_candle(self, bt, ev):
+        s1, s2, s3 = ev.s1.values, ev.s2.values, ev.s3.values
+        g = ev.gate
+        log.info("CANDLE %s %-9s | OI=%s OI_EMA=%s S1=%+d(%s) | close=%s EMA9=%s S2=%+d(%s) | delta=%s vol=%s "
+                 "imb=%s[%s] VWAP=%s fut=%s S3=%+d(%s) | KRONOS votes=%s median=%s%% (%ss) | DECISION=%s | skip=%s",
+                 bt.strftime("%H:%M"), ev.name, fmt(s1.get("oi"), 0), fmt(s1.get("oi_ema"), 0), ev.s1.direction,
+                 ev.s1.reason, fmt(s2.get("close")), fmt(s2.get("ema9")), ev.s2.direction, ev.s2.reason,
+                 fmt(s3.get("delta"), 0), fmt(s3.get("volume"), 0), fmt(s3.get("imbalance"), 3),
+                 s3.get("depth_src") or "-", fmt(s3.get("vwap")), fmt(s3.get("fut_close")), ev.s3.direction,
+                 ev.s3.reason, g.votes() if g else "-", fmt(g.median_move_pct, 3) if g and g.ran else "-",
+                 fmt(g.elapsed, 1) if g else "-", ev.decision, ev.skip or "-")
+
+    # ------------------------------------------------------------------ entry
+    def try_enter(self, ev):
+        c = self.cfg
+        us = self.u[ev.name]
+        side = "CE" if ev.direction > 0 else "PE"
+        if us.expiry is None:
+            self.load_expiries()
+            if us.expiry is None:
+                return False, "no option expiry available"
+        r = self.broker.option_chain(us.spot.security_id, "IDX_I", us.expiry.isoformat())
+        if not r.ok:
+            return False, "option chain: %s" % r.short()
+        atm = D.pick_atm(r.data)
+        if atm is None:
+            return False, "option chain empty"
+        spot, strike, ce, pe = atm
+        leg = ce if side == "CE" else pe
+        sid = str(leg.get("security_id") or "")
+        contract = self.master.by_security(sid) if sid else None
+        if contract is None:
+            contract = self.master.option(us.name, us.expiry, strike, side)
+        if contract is None or contract.option_type != side or contract.expiry != us.expiry \
+                or abs(contract.strike - strike) > 1e-6 or contract.underlying != us.name:
+            return False, "ATM %s %s not matched in instrument master (chain id %s)" % (strike, side, sid)
+        qty = contract.lot_size * int(c.LOTS)
+        if qty <= 0:
+            return False, "lot size missing"
+        ltp, bid, ask = self.om.quote(contract, max_age=1.0)
+        if not ltp or not bid or not ask or ask <= 0:
+            return False, "no live quote for %s" % contract.symbol
+        spread_pct = (ask - bid) / ltp * 100.0
+        if spread_pct > c.MAX_SPREAD_PCT:
+            return False, "spread %.2f%% > %.2f%% (bid %.2f ask %.2f)" % (spread_pct, c.MAX_SPREAD_PCT, bid, ask)
+        est_rt = self.charges.round_trip(ask * qty, ask * qty)
+        trig, dist, note = self.risk.initial_stop(ask, qty, contract.tick_size, est_rt)
+        if trig is None:
+            return False, note
+        fr = self.broker.fund_limits()
+        avail = self._available(fr.data) if fr.ok else None
+        need = ask * qty * (1 + c.FUNDS_BUFFER_PCT / 100.0) + est_rt
+        net = self.om.net_qty(contract.security_id, any_product=True, read_in_dry_run=True)
+        problem = ""
+        if avail is None:
+            problem = "funds unavailable: %s" % (fr.short() if not fr.ok else "no balance field")
+        elif avail < need:
+            problem = "insufficient funds %.0f < %.0f" % (avail, need)
+        elif net is None:
+            problem = "positions unavailable"
+        elif net != 0:
+            problem = "existing position in %s (net %d)" % (contract.symbol, net)
+        if problem:
+            if not self.dry:
+                return False, problem
+            log.info("[DRY_RUN] pre-entry check would block a live entry (%s); simulating anyway", problem)
+        log.info("ENTRY %s %s %s strike=%s spot=%.2f ltp=%.2f bid=%.2f ask=%.2f spread=%.2f%% qty=%d plan:%s",
+                 ev.name, side, contract.symbol, strike, spot, ltp, bid, ask, spread_pct, qty, note)
+        self.subscribe_option(contract)
+        no = self.risk.entries + 1
+
+        def sl_fn(px):
+            t2, _, n2 = self.risk.initial_stop(px, qty, contract.tick_size, self.charges.round_trip(px * qty, px * qty))
+            return t2, n2
+
+        pos, note = self.om.enter(no, ev.name, ev.direction, contract, ask, qty, sl_fn)
+        if pos is None:
+            return False, note
+        self.risk.entries += 1
+        us.counts["entries"] += 1
+        self.risk.charges += self.charges.order("BUY", pos.entry_price * pos.qty)
+        self.position = pos
+        trig, dist, snote = self.risk.initial_stop(pos.entry_price, pos.qty, contract.tick_size,
+                                                    self.charges.order("SELL", pos.entry_price * pos.qty))
+        if trig is None:
+            log.error("Stop not computable after fill (%s): exiting immediately", snote)
+            self.close_position("risk budget exhausted after fill")
+            return False, snote
+        pos.sl_trigger = trig
+        res = self.om.place_stop(pos)
+        if res != "OK":
+            self.close_position("exchange stop-loss %s" % res)
+            return False, "stop %s" % res
+        log.info("POSITION OPEN #%d %s %s qty=%d entry=%.2f SL=%.2f (limit %.2f) %s", pos.no, ev.name,
+                 contract.symbol, pos.qty, pos.entry_price, pos.sl_trigger, pos.sl_limit, snote)
+        return True, "filled @ %.2f" % pos.entry_price
+
+    # ------------------------------------------------------------- management
+    def manage_position(self, ts, now):
+        c = self.cfg
+        pos = self.position
+        if pos.status == "EXITING":
+            if ts - self.last_exit_try >= 10:
+                self.close_position(pos.exit_reason or "retry exit")
+            return
+        q = self.live.quote(pos.contract.security_id)
+        ltp = bid = None
+        if q is not None and q[3] <= 5:
+            ltp, bid = q[0], q[1]
+        elif ts - self.last_rest_quote >= 3:
+            self.last_rest_quote = ts
+            ltp, bid, _ = self.om.quote(pos.contract)
+        if ltp:
+            pos.high_water = max(pos.high_water, ltp)
+        near_stop = ltp is not None and ltp <= pos.sl_trigger * 1.02
+        if ts - pos.last_poll_ts >= (0.5 if near_stop else c.STOP_POLL_SECONDS):
+            pos.last_poll_ts = ts
+            st = self.om.poll_stop(pos)
+            if st == "STOPPED":
+                self.on_closed(pos, "stop-loss hit")
+                return
+            if st == "TRIGGERED":
+                if not pos.triggered_ts:
+                    pos.triggered_ts = ts
+                    log.warning("Stop %s triggered (ltp %s, limit %.2f): waiting %ss for the fill",
+                                pos.sl_order_id, fmt(ltp), pos.sl_limit, c.STOP_TRIGGER_GRACE_SECONDS)
+                elif ts - pos.triggered_ts >= c.STOP_TRIGGER_GRACE_SECONDS:
+                    self.close_position("stop triggered but its limit %.2f did not fill" % pos.sl_limit)
+                    return
+            else:
+                pos.triggered_ts = 0.0
+            if st == "MISSING":
+                net = self.om.net_qty(pos.contract.security_id)
+                if net is not None and net <= 0:
+                    self.on_closed(pos, "position closed outside the strategy")
+                    return
+                log.error("Stop order missing while position open: re-placing")
+                res = self.om.place_stop(pos)
+                if res != "OK":
+                    self.close_position("stop could not be re-placed (%s)" % res)
+                    return
+        if now >= self.t(c.SQUARE_OFF_TIME):
+            self.close_position("EOD square-off %s" % c.SQUARE_OFF_TIME)
+            return
+        if ltp:
+            mtm = (ltp - pos.entry_price) * pos.qty
+            if self.risk.loss_cap_hit(mtm, self.charges.order("SELL", ltp * pos.qty)):
+                self.risk.halt("daily loss cap Rs %.0f hit (realised %.0f, open MTM %.0f)" % (
+                    c.DAILY_LOSS_CAP, self.risk.realized_net(), mtm))
+                self.close_position("daily loss cap")
+                return
+            new_sl, be, note = trailing_stop(pos.entry_price, pos.high_water, ltp, pos.sl_trigger, pos.be_done, c,
+                                             pos.tick)
+            if new_sl is None or new_sl <= pos.sl_trigger:
+                pos.be_done = be
+            elif ts - pos.last_modify_ts >= c.MIN_MODIFY_INTERVAL_SECONDS:
+                pos.last_modify_ts = ts
+                old = pos.sl_trigger
+                if self.om.modify_stop(pos, new_sl):
+                    pos.be_done = be
+                    log.info("SL %.2f -> %.2f (%s) ltp=%.2f high=%.2f", old, new_sl, note, ltp, pos.high_water)
+        if not self.dry and ts - self.last_pos_check >= c.POSITION_RECONCILE_SECONDS:
+            self.last_pos_check = ts
+            net = self.om.net_qty(pos.contract.security_id)
+            if net is not None and net <= 0 and self.position is pos:
+                st = self.om.poll_stop(pos)
+                self.on_closed(pos, "stop-loss hit" if st == "STOPPED" else "position closed outside the strategy")
+
+    def close_position(self, reason):
+        pos = self.position
+        if pos is None:
+            return
+        self.last_exit_try = self.clock.ts()
+        ok = self.om.exit(pos, reason)
+        if ok:
+            self.on_closed(pos, reason)
+        else:
+            pos.status = "EXITING"
+            pos.exit_reason = reason
+            log.critical("EXIT FAILED for %s (%s): retrying every 10s; exchange stop stays as protection",
+                         pos.contract.symbol, reason)
+
+    def on_closed(self, pos, reason):
+        if self.position is not pos:
+            return
+        self.om.cancel_stop(pos)
+        px = pos.exit_price
+        if not px:
+            ltp, bid, _ = self.om.quote(pos.contract)
+            px = bid or ltp or pos.sl_trigger
+        gross = (px - pos.entry_price) * pos.qty
+        ch_exit = self.charges.order("SELL", px * pos.qty)
+        ch_entry = self.charges.order("BUY", pos.entry_price * pos.qty)
+        self.risk.realized_gross += gross
+        self.risk.charges += ch_exit
+        self.risk.last_exit_ts = pos.exit_ts or self.clock.ts()
+        rec = TradeRecord(pos.no, pos.underlying, pos.contract.symbol, pos.side, pos.qty,
+                          D.ist_from_epoch(pos.entry_ts).strftime("%H:%M:%S"), pos.entry_price,
+                          D.ist_from_epoch(self.risk.last_exit_ts).strftime("%H:%M:%S"), px, reason, gross,
+                          ch_entry + ch_exit)
+        self.risk.trades.append(rec)
+        self.position = None
+        log.info("TRADE CLOSED #%d %s %s qty=%d entry=%.2f exit=%.2f gross=%+.2f charges=%.2f net=%+.2f | "
+                 "day net=%+.2f | %s", rec.no, rec.underlying, rec.symbol, rec.qty, rec.entry_price, px, gross,
+                 rec.charges, rec.net, self.risk.realized_net(), reason)
+        if self.risk.loss_cap_hit():
+            self.risk.halt("daily loss cap reached")
+
+    # ----------------------------------------------------------- kill switches
+    def refresh_kill_switches(self):
+        """Network part of the kill switches (run ahead of each candle close, never on the hot path)."""
+        c = self.cfg
+        self.ks_refreshed = self.clock.ts()
+        if self.kill_url:
+            try:
+                rr = requests.get(self.kill_url, timeout=4)
+                if rr.status_code == 200:
+                    txt = rr.text.strip()
+                    val = None
+                    try:
+                        j = json.loads(txt)
+                        if isinstance(j, dict):
+                            for k, v in j.items():
+                                if str(k).lower() == "trading_enabled":
+                                    val = as_bool(str(v))
+                        else:
+                            val = as_bool(str(j))
+                    except ValueError:
+                        val = as_bool(txt.splitlines()[0] if txt else "")
+                    if val is not None and val != self.url_enabled:
+                        log.warning("KILL_SWITCH_URL -> trading %s", "ENABLED" if val else "DISABLED")
+                    if val is not None:
+                        self.url_enabled = val
+                    else:
+                        log.warning("KILL_SWITCH_URL: unrecognised content (keeping last state: %s)",
+                                    self.url_enabled)
+                else:
+                    log.warning("KILL_SWITCH_URL HTTP %s (keeping last state: %s)", rr.status_code, self.url_enabled)
+            except requests.RequestException as e:
+                log.warning("KILL_SWITCH_URL unreachable (%s); keeping last state: %s", type(e).__name__,
+                            self.url_enabled)
+        if c.CHECK_DHAN_KILL_SWITCH and self.broker is not None and not self.dry:
+            r = self.broker.kill_switch_status()
+            if r.ok and isinstance(r.data, dict):
+                active = str(r.data.get("killSwitchStatus", "")).upper() in ("ACTIVE", "ACTIVATE", "ACTIVATED")
+                if active != self.dhan_ks_active:
+                    log.warning("Dhan account kill switch is %s", "ACTIVE" if active else "inactive")
+                self.dhan_ks_active = active
+
+    def kill_switch_state(self):
+        """(enabled, reason) from TRADING_ENABLED, KILL_SWITCH_URL and Dhan's account kill switch."""
+        if self.var_trading is False:
+            return False, "TRADING_ENABLED=false"
+        if self.kill_url and not self.url_enabled:
+            return False, "KILL_SWITCH_URL says disabled"
+        if self.dhan_ks_active:
+            return False, "Dhan account kill switch ACTIVE"
+        return True, ""
+
+    def check_kill_switches(self, at_start=False):
+        if at_start:
+            self.refresh_kill_switches()
+        enabled, why = self.kill_switch_state()
+        if at_start and not enabled:
+            log.warning("Kill switch (%s): no new entries; any open position will be exited.", why)
+            if self.position is not None:
+                self.close_position("kill switch: %s" % why)
+        return enabled, why
+
+    # --------------------------------------------------------------- EOD
+    def eod_summary(self):
+        self.eod_done = True
+        rk = self.risk
+        log.info("=" * 78)
+        log.info("EOD SUMMARY %s (%s)", self.today, "DRY_RUN" if self.dry else "LIVE")
+        if not rk.trades:
+            log.info("Trades: none")
+        for t in rk.trades:
+            log.info("Trade #%d %s %s %s qty=%d in %s @ %.2f out %s @ %.2f | gross %+.2f charges %.2f net %+.2f | %s",
+                     t.no, t.underlying, t.side, t.symbol, t.qty, t.entry_time, t.entry_price, t.exit_time,
+                     t.exit_price, t.gross, t.charges, t.net, t.exit_reason)
+        log.info("Entries %d | realised gross %+.2f | est. charges %.2f | net %+.2f | halted: %s",
+                 rk.entries, rk.realized_gross, rk.charges, rk.realized_net(), rk.halt_reason or "no")
+        for us in self.u.values():
+            k = us.counts
+            log.info("Signals %-9s candles=%d S1 +%d/-%d S2 +%d/-%d S3 +%d/-%d aligned=%d kronos run=%d pass=%d "
+                     "entries=%d", us.name, k["candles"], k["s1+"], k["s1-"], k["s2+"], k["s2-"], k["s3+"],
+                     k["s3-"], k["aligned"], k["kronos_run"], k["kronos_pass"], k["entries"])
+        if self.position is not None:
+            log.warning("Position still open at EOD report: %s (exchange stop %s)", self.position.contract.symbol,
+                        self.position.sl_order_id)
+        log.info("=" * 78)
+
+    def shutdown(self):
+        for f in (self.mfeed, self.dfeed):
+            if f is not None:
+                f.stop()
+        self.live.stop()
+        if self.gate is not None:
+            self.gate.shutdown()
+        if self.position is not None:
+            log.warning("Stopping with an open position %s; its exchange stop-loss order stays live.",
+                        self.position.contract.symbol)
+
+
+def run(overrides=None):
+    setup_logging()
+    cfg = build_config(overrides)
+    strat = Strategy(cfg)
+
+    def on_term(signum, frame):
+        log.warning("Signal %s received: stopping after this iteration", signum)
+        strat.stop_flag = True
+
+    try:
+        signal.signal(signal.SIGTERM, on_term)
+    except (ValueError, OSError):
+        pass
+    try:
+        if strat.start():
+            strat.loop()
+    except KeyboardInterrupt:
+        log.warning("Interrupted")
+    except Exception as e:
+        log.exception("Fatal error: %s", e)
+    finally:
+        strat.shutdown()
+        log.info("Strategy process finished.")
+
+
+if __name__ != "nbcb_single_file_under_test":
+    run()

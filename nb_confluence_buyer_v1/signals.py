@@ -127,12 +127,21 @@ def s2_price(close, period=9, lookback=3, whipsaw_window=6, whipsaw_max=2):
     return Signal(0, "close equals EMA9", v)
 
 
-def ema_exit(close, direction, period=9):
-    """True when the index closed back across EMA9 against a position of `direction`."""
+def ema_exit(close, direction, period=9, mode="close"):
+    """True when the index closed back across EMA9 against a position of `direction`.
+
+    mode "close": the close is on the wrong side of EMA9 (default).
+    mode "cross": only a fresh cross against the position on this candle.
+    mode "off":   never.
+    """
     c = np.asarray(close, dtype=float)
-    if len(c) < 2:
+    if len(c) < 2 or str(mode).lower() == "off":
         return False, float("nan")
     e = ema(c, period)
+    if str(mode).lower() == "cross":
+        if direction > 0:
+            return bool(c[-1] < e[-1] and c[-2] >= e[-2]), float(e[-1])
+        return bool(c[-1] > e[-1] and c[-2] <= e[-2]), float(e[-1])
     if direction > 0:
         return bool(c[-1] < e[-1]), float(e[-1])
     return bool(c[-1] > e[-1]), float(e[-1])

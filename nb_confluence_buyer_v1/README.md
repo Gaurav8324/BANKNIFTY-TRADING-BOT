@@ -223,9 +223,17 @@ nb_confluence_buyer_v1/
    - every order request and response
    - an EOD SUMMARY at 15:20
 **If Dhan Cloud keeps only one file** (uploaded files disappear, or the run log says `No code found in script data`), use the single-file build instead:
-- Upload **only** `single_file/main.py`. It has all nine modules merged, with the CONFIG block and variable placeholders still at the top.
-- Delete every other file in the strategy.
-- To rebuild it after editing the modules: `python tools/build_single_file.py`. The whole test suite also passes against the merged file.
+- There are three single-file strategies in `single_file/`. Each one has all nine modules merged, with the CONFIG block and variable placeholders still at the top. They differ only in four CONFIG lines:
+
+  | File | Entry needs | EMA9 exit | Tag prefix |
+  |---|---|---|---|
+  | `nb_full_confluence.py` | S1 OI + S2 EMA9 + S3 order flow + S4 Kronos | close against EMA9 | `NBCB1` |
+  | `nb_ema_oi.py` | S1 OI + S2 EMA9 (Kronos is not loaded, so it starts faster) | close against EMA9 | `NBEO1` |
+  | `nb_kronos_only.py` | S4 Kronos alone; Kronos picks CE (≥7/10 up) or PE (≥7/10 down) | only on a fresh cross of EMA9 | `NBKR1` |
+
+  All three keep the same order handling and risk rules: LIMIT entry, exchange stop, breakeven, trail, 15:15 square-off and the ₹2,000 daily cap.
+- Upload **only one** of these files as the strategy's only file, and delete every other file in the strategy. To run two variants at once, create a separate Dhan strategy for each. Each variant has its own tag prefix, so restart rebuilds never adopt another variant's orders. The daily loss cap is counted per strategy.
+- To rebuild the files after editing the modules, run `python tools/build_single_file.py`. The full variant passes the whole test suite; the other two pass every test that does not depend on the full variant's defaults.
 
 8. **Go live.** After a clean paper session, set `DRY_RUN` to `false` (or delete the variable) and restart.
 
@@ -404,6 +412,8 @@ All settings are flat assignments in the CONFIG block at the top of `main.py`, s
 |---|---|---|---|
 | Run | `DRY_RUN` | `False` | `True` logs simulated fills; no orders |
 | | `TAG_PREFIX` | `"NBCB1"` | Correlation-ID prefix, used to find this strategy's own orders after a restart |
+| Strategy | `SIGNALS` | `["S1","S2","S3","S4"]` | Entry signals that must agree; any non-empty subset. Without S4, Kronos is not loaded. With S4 alone, Kronos picks the direction. |
+| | `EMA_EXIT_MODE` | `"close"` | `close`: exit when the index closes against EMA9. `cross`: exit only on a fresh cross. `off`: no EMA9 exit. |
 | Instruments | `UNDERLYINGS` | NIFTY, BANKNIFTY | Index names in Dhan's instrument master |
 | | `TIE_BREAK_ORDER` | NIFTY first | Winner when Kronos agreement is equal |
 | | `LOTS` | `1` | Lots per trade |

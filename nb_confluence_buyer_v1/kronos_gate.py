@@ -218,6 +218,22 @@ class KronosGate:
         return GateResult(True, passed, agree, int(arr.size), up, down, med, elapsed, reason,
                           [round(x, 2) for x in arr.tolist()])
 
+    def evaluate_either(self, store):
+        """Kronos as the only entry signal: (direction, GateResult). Bullish if enough paths end up
+        with a large enough median rise, bearish for the mirror case, else (0, result)."""
+        c = self.cfg
+        r = self.evaluate(store, +1)
+        if not r.ran or r.passed:
+            return (1 if r.passed else 0), r
+        bear_votes = r.down >= int(c.KRONOS_MIN_AGREE)
+        bear_move = -r.median_move_pct >= float(c.KRONOS_MIN_MEDIAN_MOVE_PCT)
+        if bear_votes and bear_move:
+            return -1, GateResult(True, True, r.down, r.total, r.up, r.down, r.median_move_pct, r.elapsed,
+                                  "PASS", r.closes)
+        r.reason = "no direction: up %d / down %d of %d, median %+.3f%%" % (r.up, r.down, r.total,
+                                                                             r.median_move_pct)
+        return 0, r
+
     def _on_error(self, msg):
         log.critical("Kronos inference ERROR (%s)", msg)
         if self.cfg.KRONOS_ERROR_DISABLES_DAY:

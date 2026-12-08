@@ -146,3 +146,13 @@ def test_s3_data_quality_gates():
     assert "depth samples" in S.s3_orderflow(_flow(depth_samples=10), 26010.0, 26000.0).reason
     assert S.s3_orderflow(None, 26010.0, 26000.0).direction == 0
     assert S.s3_orderflow(_flow(imbalance=float("nan")), 26010.0, 26000.0).direction == 0
+
+
+def test_ema_exit_modes():
+    above = [100.0] * 20 + [101.0, 102.0, 103.0]
+    cross = above + [90.0]                       # crosses below EMA9 on the last candle
+    stay = cross + [89.0]                        # still below, no fresh cross
+    assert S.ema_exit(cross, +1, mode="close")[0] and S.ema_exit(cross, +1, mode="cross")[0]
+    assert S.ema_exit(stay, +1, mode="close")[0] and not S.ema_exit(stay, +1, mode="cross")[0]
+    assert not S.ema_exit(cross, +1, mode="off")[0]
+    assert not S.ema_exit(cross, -1, mode="cross")[0]

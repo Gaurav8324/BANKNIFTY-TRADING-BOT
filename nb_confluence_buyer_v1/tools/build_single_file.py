@@ -2,7 +2,13 @@
 tools/build_single_file.py - merge the nine strategy modules into ONE main.py.
 
 For Dhan Cloud setups where only a single script is kept (uploads of extra
-files go missing). Output: single_file/main.py - upload or paste just that.
+files go missing). Builds three variants of the same tested code into single_file/:
+
+    nb_full_confluence.py   S1 OI + S2 EMA9 + S3 order flow + S4 Kronos (the original)
+    nb_ema_oi.py            S1 OI + S2 EMA9 only (no order flow, no Kronos)
+    nb_kronos_only.py       S4 Kronos only (Kronos picks CE or PE), EMA9 exit on a fresh cross
+
+Upload just ONE of them as the strategy's only file.
 
     python tools/build_single_file.py
 
@@ -43,6 +49,22 @@ def strip_intra(src):
     return "\n".join(out).rstrip() + "\n"
 
 
+VARIANTS = {
+    "nb_full_confluence.py": {},
+    "nb_ema_oi.py": {"STRATEGY_NAME": '"NB EMA + OI Buyer v1"', "SIGNALS": '["S1", "S2"]',
+                     "TAG_PREFIX": '"NBEO1"'},
+    "nb_kronos_only.py": {"STRATEGY_NAME": '"NB Kronos Buyer v1"', "SIGNALS": '["S4"]',
+                          "EMA_EXIT_MODE": '"cross"', "TAG_PREFIX": '"NBKR1"'},
+}
+
+
+def set_config(text, key, value):
+    pat = re.compile(r"^%s = [^#\n]*?(\s*#.*)?$" % re.escape(key), re.M)
+    if len(pat.findall(text)) != 1:
+        raise SystemExit("config key %s not found exactly once" % key)
+    return pat.sub(lambda m: "%s = %s%s" % (key, value, m.group(1) or ""), text, count=1)
+
+
 def build():
     main_src = (ROOT / "main.py").read_text(encoding="utf-8")
     head, sep, rest = main_src.partition(CONFIG_END)
@@ -66,12 +88,20 @@ def build():
     # Start whenever the file is executed (however the runner names it); only the test loader opts out.
     body = body.replace(guard, 'if __name__ != "nbcb_single_file_under_test":\n    run()')
     parts.append(body)
-    out = ROOT / "single_file" / "main.py"
-    out.parent.mkdir(exist_ok=True)
-    text = "".join(parts)
-    compile(text, str(out), "exec")
-    out.write_text(text, encoding="utf-8")
-    print("wrote %s (%d lines)" % (out, text.count("\n")))
+    base = "".join(parts)
+    outdir = ROOT / "single_file"
+    outdir.mkdir(exist_ok=True)
+    old = outdir / "main.py"
+    if old.exists():
+        old.unlink()
+    for fname, over in VARIANTS.items():
+        text = base
+        for key, value in over.items():
+            text = set_config(text, key, value)
+        out = outdir / fname
+        compile(text, str(out), "exec")
+        out.write_text(text, encoding="utf-8")
+        print("wrote %s (%d lines)" % (out, text.count("\n")))
 
 
 if __name__ == "__main__":

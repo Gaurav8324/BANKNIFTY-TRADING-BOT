@@ -12,7 +12,14 @@
 
 # --- run mode -----------------------------------------------------------------
 DRY_RUN = False                    # True: log simulated fills, never send orders
-TAG_PREFIX = "NBCB1"               # correlationId prefix of every order we place
+TAG_PREFIX = "NBKR1"               # correlationId prefix of every order we place
+
+# --- strategy variant -------------------------------------------------------------
+STRATEGY_NAME = "NB Kronos Buyer v1"
+SIGNALS = ["S4"]  # entry signals that must agree on the same candle:
+                                    #   S1 futures OI, S2 index vs EMA9, S3 order flow, S4 Kronos.
+                                    #   With S4 alone, Kronos picks the direction by itself.
+EMA_EXIT_MODE = "cross"            # exit when index closes against EMA9: close | cross | off
 
 # --- instruments ----------------------------------------------------------------
 UNDERLYINGS = ["NIFTY", "BANKNIFTY"]   # SYMBOL_NAME in Dhan's instrument master
@@ -458,12 +465,21 @@ def s2_price(close, period=9, lookback=3, whipsaw_window=6, whipsaw_max=2):
     return Signal(0, "close equals EMA9", v)
 
 
-def ema_exit(close, direction, period=9):
-    """True when the index closed back across EMA9 against a position of `direction`."""
+def ema_exit(close, direction, period=9, mode="close"):
+    """True when the index closed back across EMA9 against a position of `direction`.
+
+    mode "close": the close is on the wrong side of EMA9 (default).
+    mode "cross": only a fresh cross against the position on this candle.
+    mode "off":   never.
+    """
     c = np.asarray(close, dtype=float)
-    if len(c) < 2:
+    if len(c) < 2 or str(mode).lower() == "off":
         return False, float("nan")
     e = ema(c, period)
+    if str(mode).lower() == "cross":
+        if direction > 0:
+            return bool(c[-1] < e[-1] and c[-2] >= e[-2]), float(e[-1])
+        return bool(c[-1] > e[-1] and c[-2] <= e[-2]), float(e[-1])
     if direction > 0:
         return bool(c[-1] < e[-1]), float(e[-1])
     return bool(c[-1] > e[-1]), float(e[-1])
@@ -2649,6 +2665,22 @@ class KronosGate:
         return GateResult(True, passed, agree, int(arr.size), up, down, med, elapsed, reason,
                           [round(x, 2) for x in arr.tolist()])
 
+    def evaluate_either(self, store):
+        """Kronos as the only entry signal: (direction, GateResult). Bullish if enough paths end up
+        with a large enough median rise, bearish for the mirror case, else (0, result)."""
+        c = self.cfg
+        r = self.evaluate(store, +1)
+        if not r.ran or r.passed:
+            return (1 if r.passed else 0), r
+        bear_votes = r.down >= int(c.KRONOS_MIN_AGREE)
+        bear_move = -r.median_move_pct >= float(c.KRONOS_MIN_MEDIAN_MOVE_PCT)
+        if bear_votes and bear_move:
+            return -1, GateResult(True, True, r.down, r.total, r.up, r.down, r.median_move_pct, r.elapsed,
+                                  "PASS", r.closes)
+        r.reason = "no direction: up %d / down %d of %d, median %+.3f%%" % (r.up, r.down, r.total,
+                                                                             r.median_move_pct)
+        return 0, r
+
     def _on_error(self, msg):
         log.critical("Kronos inference ERROR (%s)", msg)
         if self.cfg.KRONOS_ERROR_DISABLES_DAY:
@@ -3346,6 +3378,11 @@ class Strategy:
         self.broker = None
         self.master = None
         self.gate = None
+        self.signals = [str(x).upper() for x in cfg.SIGNALS]
+        unknown = set(self.signals) - {"S1", "S2", "S3", "S4"}
+        if unknown or not self.signals:
+            raise ValueError("SIGNALS must be a non-empty subset of S1, S2, S3, S4 (got %r)" % (cfg.SIGNALS,))
+        self.use_kronos = "S4" in self.signals
         self.om = None
         self.u = {}
         self.position = None
@@ -3375,8 +3412,9 @@ class Strategy:
     def start(self):
         c = self.cfg
         log.info("=" * 78)
-        log.info("NB Confluence Buyer v1 | %s | mode=%s | stop=%s | engine=%s", self.today,
-                 "DRY_RUN (no orders)" if self.dry else "LIVE", c.STOP_MODE, c.KRONOS_ENGINE)
+        log.info("%s | %s | mode=%s | stop=%s | signals=%s | ema_exit=%s", c.STRATEGY_NAME, self.today,
+                 "DRY_RUN (no orders)" if self.dry else "LIVE", c.STOP_MODE, "+".join(self.signals),
+                 c.EMA_EXIT_MODE)
         log.info("Variables: TRADING_ENABLED=%s KILL_SWITCH_URL=%s DRY_RUN_VAR=%s CLIENT_ID=%s ACCESS_TOKEN=%s",
                  {None: "unset(->enabled)", True: "true", False: "false"}[self.var_trading],
                  "set" if self.kill_url else "unset", {None: "unset", True: "true", False: "false"}[
@@ -3417,8 +3455,11 @@ class Strategy:
             log.info("%s: index id=%s | future %s id=%s lot=%d tick=%.2f expiry=%s", name, spot.security_id,
                      fut.symbol, fut.security_id, fut.lot_size, fut.tick_size, fut.expiry)
 
-        self.gate = KronosGate(c, self.cal)
-        self.gate.load()
+        if self.use_kronos:
+            self.gate = KronosGate(c, self.cal)
+            self.gate.load()
+        else:
+            log.info("Kronos not used by this variant (signals=%s)", "+".join(self.signals))
 
         self.om = OrderManager(self.broker, c, self.clock, self.live, self.dry, c.TAG_PREFIX)
         self.warmup()
@@ -3713,7 +3754,8 @@ class Strategy:
             us = self.u.get(self.position.underlying)
             ev = evals.get(self.position.underlying)
             if us is not None and ev is not None and ev.data_ok:
-                hit, e9 = S.ema_exit(us.spot_store.closes(), self.position.direction, c.PRICE_EMA_PERIOD)
+                hit, e9 = S.ema_exit(us.spot_store.closes(), self.position.direction, c.PRICE_EMA_PERIOD,
+                                     c.EMA_EXIT_MODE)
                 if hit:
                     self.close_position("signal exit: %s closed %s EMA9 %.2f" % (
                         us.name, "below" if self.position.direction > 0 else "above", e9))
@@ -3725,7 +3767,7 @@ class Strategy:
         block = self.risk.entry_block_reason(b, bt.strftime("%H:%M"), 1 if self.position is not None else 0)
         if not block and not enabled:
             block = "kill switch: %s" % why
-        if not block and (self.gate is None or not self.gate.ready):
+        if not block and self.use_kronos and (self.gate is None or not self.gate.ready):
             block = "Kronos unavailable: %s" % (self.gate.error if self.gate else "not loaded")
         if not block and self.broker.auth_failed:
             block = "Dhan auth failed"
@@ -3734,29 +3776,40 @@ class Strategy:
         for ev in evals.values():
             if not ev.aligned:
                 ev.decision = "NO TRADE"
-                ev.skip = ev.skip or "S1-S3 not aligned"
+                ev.skip = ev.skip or "%s not aligned" % "+".join(s for s in self.signals if s != "S4")
         winner = None
+        passed = []
         if cands:
             if block:
                 for ev in cands:
                     ev.decision, ev.skip = "SKIP", block
-            else:
+            elif not self.use_kronos:
+                for ev in cands:
+                    ev.gate = None
+                passed = list(cands)
+            if not block and self.use_kronos:
                 for ev in cands:
                     us = self.u[ev.name]
                     us.counts["kronos_run"] += 1
-                    ev.gate = self.gate.evaluate(us.fut_store, ev.direction)
+                    if ev.direction == 0:            # Kronos-only variant: Kronos picks the side
+                        ev.direction, ev.gate = self.gate.evaluate_either(us.fut_store)
+                    else:
+                        ev.gate = self.gate.evaluate(us.fut_store, ev.direction)
                     if ev.gate.passed:
                         us.counts["kronos_pass"] += 1
                     else:
                         ev.decision, ev.skip = "SKIP", "Kronos: %s" % ev.gate.reason
                 passed = [ev for ev in cands if ev.gate is not None and ev.gate.passed]
-                if passed:
-                    order = {n: i for i, n in enumerate(c.TIE_BREAK_ORDER)}
-                    passed.sort(key=lambda e: (-e.gate.agree, order.get(e.name, 99)))
-                    winner = passed[0]
-                    for ev in passed[1:]:
-                        ev.decision, ev.skip = "SKIP", "other index won (Kronos %s vs %s)" % (
-                            ev.gate.votes(), winner.gate.votes())
+            if not block and passed:
+                order = {n: i for i, n in enumerate(c.TIE_BREAK_ORDER)}
+                passed.sort(key=lambda e: (-(e.gate.agree if e.gate is not None else 0), order.get(e.name, 99)))
+                winner = passed[0]
+                for ev in passed[1:]:
+                    if winner.gate is not None:
+                        why = "other index won (Kronos %s vs %s)" % (ev.gate.votes(), winner.gate.votes())
+                    else:
+                        why = "other index won (tie-break order)"
+                    ev.decision, ev.skip = "SKIP", why
         if winner is not None:
             ok, note = self.try_enter(winner)
             winner.decision = ("ENTER %s" % ("CE" if winner.direction > 0 else "PE")) if ok else "SKIP"
@@ -3802,9 +3855,13 @@ class Strategy:
                 us.counts[key + "+"] += 1
             elif sig.direction < 0:
                 us.counts[key + "-"] += 1
-        d = ev.s1.direction
-        ev.aligned = d != 0 and d == ev.s2.direction == ev.s3.direction
-        ev.direction = d if ev.aligned else 0
+        need = [sig for key, sig in (("S1", ev.s1), ("S2", ev.s2), ("S3", ev.s3)) if key in self.signals]
+        if need:
+            d = need[0].direction
+            ev.aligned = d != 0 and all(sig.direction == d for sig in need)
+            ev.direction = d if ev.aligned else 0
+        else:                                    # Kronos only: every complete candle is a candidate
+            ev.aligned, ev.direction = True, 0
         if ev.aligned:
             us.counts["aligned"] += 1
         return ev

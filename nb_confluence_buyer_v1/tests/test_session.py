@@ -48,6 +48,15 @@ class StubGate:
                           10 - agree if direction > 0 else agree, med * direction, 0.3,
                           "PASS" if passed else "only %d/10 paths agree" % agree)
 
+    def evaluate_either(self, store):
+        name = store.name.split("-")[0]
+        self.calls.append((name, 0))
+        agree, med = self.results.get(name, (8, 0.2))
+        passed = agree >= 7 and abs(med) >= 0.10
+        d = (1 if med > 0 else -1) if passed else 0
+        up, down = (agree, 10 - agree) if med > 0 else (10 - agree, agree)
+        return d, GateResult(True, passed, agree, 10, up, down, med, 0.3, "PASS" if passed else "no direction")
+
     def shutdown(self):
         pass
 
@@ -509,3 +518,55 @@ def test_super_order_stop_leg_fills():
     h.option_market(74.0, bid=73.9)
     h.manage()
     assert h.s.position is None and "stop-loss hit" in h.s.risk.trades[0].exit_reason
+
+
+# ------------------------------------------------------------ strategy variants
+def test_variant_ema_oi_only_ignores_order_flow_and_kronos(caplog):
+    caplog.set_level("INFO")
+    gate = StubGate({"NIFTY": (2, -0.5)})              # Kronos would reject; it must not be consulted
+    h = Harness(gate=gate, SIGNALS=["S1", "S2"])
+    h.start()
+    prime_option_book(h)
+    h.candle(at("10:00:00"), {"NIFTY": +1, "BANKNIFTY": 0})
+    h.evaluate(at("10:05:00"))
+    assert h.s.position is not None and h.s.position.side == "CE", caplog.text[-2000:]
+    assert gate.calls == []
+
+
+def test_variant_ema_oi_only_needs_both_signals(caplog):
+    caplog.set_level("INFO")
+    h = Harness(SIGNALS=["S1", "S2"])
+    h.start()
+    prime_option_book(h)
+    h.candle(at("10:00:00"), {"NIFTY": 0, "BANKNIFTY": 0})    # no fresh EMA cross, OI falling
+    h.evaluate(at("10:05:00"))
+    assert h.s.position is None and "S1+S2 not aligned" in caplog.text
+
+
+def test_variant_kronos_only_picks_direction_and_tie_break(caplog):
+    caplog.set_level("INFO")
+    gate = StubGate({"NIFTY": (8, -0.2), "BANKNIFTY": (7, -0.15)})
+    h = Harness(gate=gate, SIGNALS=["S4"], EMA_EXIT_MODE="cross")
+    h.start()
+    prime_option_book(h)
+    h.candle(at("10:00:00"), {"NIFTY": 0, "BANKNIFTY": 0})    # S1-S3 say nothing; Kronos decides
+    h.evaluate(at("10:05:00"))
+    pos = h.s.position
+    assert pos is not None and pos.side == "PE" and pos.underlying == "NIFTY", caplog.text[-2000:]
+    assert ("NIFTY", 0) in gate.calls and ("BANKNIFTY", 0) in gate.calls
+    assert "other index won" in caplog.text
+
+
+def test_variant_kronos_only_no_direction_no_trade(caplog):
+    caplog.set_level("INFO")
+    h = Harness(gate=StubGate({"NIFTY": (5, 0.05), "BANKNIFTY": (6, -0.02)}), SIGNALS=["S4"])
+    h.start()
+    prime_option_book(h)
+    h.candle(at("10:00:00"), {"NIFTY": 0, "BANKNIFTY": 0})
+    h.evaluate(at("10:05:00"))
+    assert h.s.position is None and "Kronos: no direction" in caplog.text
+
+
+def test_bad_signals_setting_is_rejected():
+    with pytest.raises(ValueError):
+        main.Strategy(main.build_config(dict(SIGNALS=["S5"])))
