@@ -132,7 +132,7 @@ GST_PCT = 18.0
 # --- API & infrastructure ---------------------------------------------------------------------
 HTTP_TIMEOUT_SECONDS = 8
 ORDER_RATE_PER_SEC = 8             # Dhan: 10/s
-DATA_RATE_PER_SEC = 4              # Dhan: 5/s
+DATA_RATE_PER_SEC = 1              # history/intraday calls per second (Dhan allows 5/s, but DH-904 was seen at 4/s)
 NON_TRADING_RATE_PER_SEC = 15      # Dhan: 20/s
 QUOTE_MIN_INTERVAL_SECONDS = 1.05  # Dhan: 1/s
 OPTION_CHAIN_MIN_INTERVAL_SECONDS = 3.1   # Dhan: 1 per 3 s

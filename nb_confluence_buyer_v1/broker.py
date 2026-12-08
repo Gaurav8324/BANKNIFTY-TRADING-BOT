@@ -78,7 +78,7 @@ class Broker:
         self._wrap_parser(http)
         self.lim = {
             "order": RateLimiter(cfg.ORDER_RATE_PER_SEC, burst=2),
-            "data": RateLimiter(cfg.DATA_RATE_PER_SEC, burst=2),
+            "data": RateLimiter(cfg.DATA_RATE_PER_SEC, burst=1),
             "quote": RateLimiter(1.0 / cfg.QUOTE_MIN_INTERVAL_SECONDS, burst=1),
             "chain": RateLimiter(1.0 / cfg.OPTION_CHAIN_MIN_INTERVAL_SECONDS, burst=1),
             "other": RateLimiter(cfg.NON_TRADING_RATE_PER_SEC, burst=3),
