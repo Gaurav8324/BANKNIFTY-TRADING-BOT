@@ -2,8 +2,9 @@
 # NB Confluence Buyer v1  -  Dhan Cloud strategy (Python 3.11, DhanHQ v2, dhanhq SDK)
 #
 # Buys 1 lot of the ATM CE (bullish) or ATM PE (bearish) on NIFTY / BANKNIFTY when
-# four signals agree on the same closed 5-minute candle:
+# the chosen signals (SIGNALS below) agree on the same closed 5-minute candle:
 #   S1 futures OI buildup  S2 index close vs EMA9  S3 futures order flow  S4 Kronos AI
+#   S5 VPIN flow toxicity (futures volume, buy/sell split per 1-minute bar)
 # Never sells options short. See README.md for setup, schedule and assumptions.
 # =============================================================================
 
@@ -17,8 +18,8 @@ TAG_PREFIX = "NBCB1"               # correlationId prefix of every order we plac
 # --- strategy variant -------------------------------------------------------------
 STRATEGY_NAME = "NB Confluence Buyer v1"
 SIGNALS = ["S1", "S2", "S3", "S4"]  # entry signals that must agree on the same candle:
-                                    #   S1 futures OI, S2 index vs EMA9, S3 order flow, S4 Kronos.
-                                    #   With S4 alone, Kronos picks the direction by itself.
+                                    #   S1 futures OI, S2 index vs EMA9, S3 order flow, S4 Kronos,
+                                    #   S5 VPIN. With S4 alone, Kronos picks the direction by itself.
 EMA_EXIT_MODE = "close"            # exit when index closes against EMA9: close | cross | off
 
 # --- instruments ----------------------------------------------------------------
@@ -92,6 +93,21 @@ KRONOS_TIMEOUT_SECONDS = 60
 KRONOS_ERROR_DISABLES_DAY = True
 KRONOS_TORCH_THREADS = 1
 KRONOS_SEED = None
+
+# --- S5: VPIN (flow toxicity on the futures' 1-minute bars) ------------------------------
+VPIN_BUCKETS_PER_DAY = 50          # a volume bucket is about 1/50 of a session's futures volume
+VPIN_WINDOW_BUCKETS = 25           # VPIN = sum |buy - sell| / volume over the last 25 buckets (~half a day)
+VPIN_ADV_DAYS = 5                  # sessions averaged for today's bucket size
+VPIN_SIGMA_BARS = 375              # 1-minute price changes behind the buy/sell split (one session)
+VPIN_HISTORY_DAYS = 14             # calendar days of 1-minute futures history loaded at start
+VPIN_CDF_MIN = 0.80                # trade only when VPIN is in its top 20% of the last ...
+VPIN_CDF_BUCKETS = 500             # ... 500 buckets (about 10 sessions)
+VPIN_MIN_HISTORY_BUCKETS = 100     # the percentile needs at least this many past buckets
+VPIN_FLOW_BUCKETS = 5              # direction = net buy-sell volume of the last 5 buckets ...
+VPIN_FLOW_MIN = 0.15               # ... at least 15% of their volume (+ CE, - PE)
+VPIN_EXIT_ON_FLOW_FLIP = True      # with S5: exit when that net flow turns this far against the position
+VPIN_REPLAY_DAYS = 0               # >0: do not trade; replay S5 over the last N sessions of Dhan's 1-minute
+                                   #     futures history, log each trade in futures points, then stop (max 45)
 
 # --- risk ------------------------------------------------------------------------------
 MAX_OPEN_POSITIONS = 1
@@ -181,6 +197,12 @@ _CONFIG = {    # every CONFIG setting above, by name (tests check this list is c
     "KRONOS_TIMEOUT_SECONDS": KRONOS_TIMEOUT_SECONDS,
     "KRONOS_ERROR_DISABLES_DAY": KRONOS_ERROR_DISABLES_DAY,
     "KRONOS_TORCH_THREADS": KRONOS_TORCH_THREADS, "KRONOS_SEED": KRONOS_SEED,
+    "VPIN_BUCKETS_PER_DAY": VPIN_BUCKETS_PER_DAY, "VPIN_WINDOW_BUCKETS": VPIN_WINDOW_BUCKETS,
+    "VPIN_ADV_DAYS": VPIN_ADV_DAYS, "VPIN_SIGMA_BARS": VPIN_SIGMA_BARS, "VPIN_HISTORY_DAYS": VPIN_HISTORY_DAYS,
+    "VPIN_CDF_MIN": VPIN_CDF_MIN, "VPIN_CDF_BUCKETS": VPIN_CDF_BUCKETS,
+    "VPIN_MIN_HISTORY_BUCKETS": VPIN_MIN_HISTORY_BUCKETS, "VPIN_FLOW_BUCKETS": VPIN_FLOW_BUCKETS,
+    "VPIN_FLOW_MIN": VPIN_FLOW_MIN, "VPIN_EXIT_ON_FLOW_FLIP": VPIN_EXIT_ON_FLOW_FLIP,
+    "VPIN_REPLAY_DAYS": VPIN_REPLAY_DAYS,
     "MAX_OPEN_POSITIONS": MAX_OPEN_POSITIONS, "MAX_ENTRIES_PER_DAY": MAX_ENTRIES_PER_DAY,
     "COOLDOWN_CANDLES_AFTER_EXIT": COOLDOWN_CANDLES_AFTER_EXIT, "DAILY_LOSS_CAP": DAILY_LOSS_CAP,
     "MAX_SPREAD_PCT": MAX_SPREAD_PCT, "FUNDS_BUFFER_PCT": FUNDS_BUFFER_PCT,
@@ -229,6 +251,7 @@ from feed import LiveState, MarketFeed, Depth20Feed, REQ_FULL, REQ_TICKER
 from kronos_gate import KronosGate, GateResult
 from orders import OrderManager, Position
 from risk import ChargeModel, DayRisk, TradeRecord, trailing_stop
+from vpin import compute_vpin, s5_vpin, vp_hhmm, vpin_flow_against, vpin_replay
 
 log = logging.getLogger("nbcb")
 FALSE_WORDS = {"false", "0", "no", "off", "disable", "disabled", "stop", "n"}
@@ -308,8 +331,10 @@ class UState:
     expiry: object = None
     oi_from_api: bool = False
     counts: dict = field(default_factory=lambda: {"candles": 0, "s1+": 0, "s1-": 0, "s2+": 0, "s2-": 0,
-                                                  "s3+": 0, "s3-": 0, "aligned": 0, "kronos_run": 0,
-                                                  "kronos_pass": 0, "entries": 0})
+                                                  "s3+": 0, "s3-": 0, "s5+": 0, "s5-": 0, "aligned": 0,
+                                                  "kronos_run": 0, "kronos_pass": 0, "entries": 0})
+    min_store: object = None          # 1-minute futures bars (VPIN)
+    vpin: object = None               # last VpinResult
 
 
 @dataclass
@@ -324,6 +349,7 @@ class CandleEval:
     decision: str = "NO TRADE"
     skip: str = ""
     data_ok: bool = True
+    s5: object = None
 
 
 # ----------------------------------------------------------------------------- strategy
@@ -346,10 +372,11 @@ class Strategy:
         self.master = None
         self.gate = None
         self.signals = [str(x).upper() for x in cfg.SIGNALS]
-        unknown = set(self.signals) - {"S1", "S2", "S3", "S4"}
+        unknown = set(self.signals) - {"S1", "S2", "S3", "S4", "S5"}
         if unknown or not self.signals:
-            raise ValueError("SIGNALS must be a non-empty subset of S1, S2, S3, S4 (got %r)" % (cfg.SIGNALS,))
+            raise ValueError("SIGNALS must be a non-empty subset of S1, S2, S3, S4, S5 (got %r)" % (cfg.SIGNALS,))
         self.use_kronos = "S4" in self.signals
+        self.use_vpin = "S5" in self.signals
         self.om = None
         self.u = {}
         self.position = None
@@ -390,6 +417,11 @@ class Strategy:
         log.info("Limits: loss cap Rs %.0f, max %d entries/day, %d open, entries %s-%s, square-off %s",
                  c.DAILY_LOSS_CAP, c.MAX_ENTRIES_PER_DAY, c.MAX_OPEN_POSITIONS, c.ENTRY_START, c.ENTRY_END,
                  c.SQUARE_OFF_TIME)
+        if self.use_vpin:
+            log.info("VPIN: %d buckets/day, window %d buckets; trade when VPIN pct >= %.0f and net flow of the last "
+                     "%d buckets >= %.2f either way; flow exit %s", c.VPIN_BUCKETS_PER_DAY, c.VPIN_WINDOW_BUCKETS,
+                     c.VPIN_CDF_MIN * 100, c.VPIN_FLOW_BUCKETS, c.VPIN_FLOW_MIN,
+                     "on" if c.VPIN_EXIT_ON_FLOW_FLIP else "off")
         if not self.cal.is_trading_day(self.today):
             log.info("Market closed today (weekend/NSE holiday). Nothing to do.")
             return False
@@ -472,9 +504,104 @@ class Strategy:
             log.info("%s warm-up: futures %d candles (OI from history API: %s), index %d candles, last %s",
                      us.name, len(us.fut_store), "yes" if us.oi_from_api else "NO -> live snapshots",
                      len(us.spot_store), D.ist_from_epoch(last) if last else "-")
-            if len(us.fut_store) < c.KRONOS_LOOKBACK:
+            if self.use_kronos and len(us.fut_store) < c.KRONOS_LOOKBACK:
                 log.warning("%s: only %d futures candles (< %d): Kronos will skip until enough history",
                             us.name, len(us.fut_store), c.KRONOS_LOOKBACK)
+            if self.use_vpin:
+                self.vpin_warmup(us)
+
+    def vpin_warmup(self, us):
+        c = self.cfg
+        if us.min_store is None:
+            us.min_store = D.CandleStore(us.name + "-fut1m", max_rows=12000)
+        df, r = D.fetch_history(self.broker, us.fut, "FUTIDX", c.VPIN_HISTORY_DAYS, self.today, self.clock.ts(),
+                                oi=False, interval=1)
+        if df is not None:
+            us.min_store.merge_api(df)
+        else:
+            log.warning("%s VPIN: 1-minute futures history unavailable (%s); S5 waits for enough data", us.name,
+                        r.short() if r is not None else "-")
+        us.vpin = v = self.vpin_now(us, self.clock.ts())
+        log.info("%s VPIN warm-up: %d one-minute futures bars, %d sessions, bucket %s (recent daily volume / %d), "
+                 "VPIN %s pct %s | %s", us.name, v.bars, v.sessions, fmt(v.bucket_size, 0), c.VPIN_BUCKETS_PER_DAY,
+                 fmt(v.vpin, 3), fmt(v.cdf * 100, 0), v.reason)
+
+    def vpin_now(self, us, upto):
+        c = self.cfg
+        return compute_vpin(us.min_store.df if us.min_store is not None else None, upto, None,
+                            c.VPIN_BUCKETS_PER_DAY, c.VPIN_WINDOW_BUCKETS, c.VPIN_ADV_DAYS, c.VPIN_SIGMA_BARS,
+                            c.VPIN_CDF_BUCKETS, c.VPIN_FLOW_BUCKETS, c.VPIN_MIN_HISTORY_BUCKETS)
+
+    # ------------------------------------------------------------------ VPIN replay
+    def replay_vpin(self):
+        """VPIN_REPLAY_DAYS > 0: replay S5 over recent sessions of Dhan's 1-minute futures history (no feed,
+        no orders), log each trade and a summary in futures points, then stop."""
+        c = self.cfg
+        n = max(1, min(45, int(c.VPIN_REPLAY_DAYS)))
+        log.info("=" * 78)
+        log.info("%s | VPIN REPLAY of the last %d sessions | %s | no orders, no live feed", c.STRATEGY_NAME, n,
+                 self.today)
+        log.info("Rules: entries %s-%s, max %d a day, %d candle cooldown, VPIN pct >= %.0f and net flow of the "
+                 "last %d buckets >= %.2f, flow exit %s, square-off %s", c.ENTRY_START, c.ENTRY_END,
+                 c.MAX_ENTRIES_PER_DAY, c.COOLDOWN_CANDLES_AFTER_EXIT, c.VPIN_CDF_MIN * 100, c.VPIN_FLOW_BUCKETS,
+                 c.VPIN_FLOW_MIN, "on" if c.VPIN_EXIT_ON_FLOW_FLIP else "off", c.SQUARE_OFF_TIME)
+        if not self.client_id or not self.token:
+            log.critical("CLIENT_ID / ACCESS_TOKEN not available. Stopping.")
+            return False
+        from dhanhq import DhanContext, dhanhq
+        self.broker = Broker(dhanhq(DhanContext(self.client_id, self.token)), c)
+        self.master = D.InstrumentMaster(D.download_master(c.INSTRUMENT_MASTER_URL, c.UNDERLYINGS))
+        days_back = min(89, int(c.VPIN_HISTORY_DAYS) + int(math.ceil(n * 7 / 5.0)) + 4)
+        kw = dict(buckets_per_day=c.VPIN_BUCKETS_PER_DAY, window=c.VPIN_WINDOW_BUCKETS, adv_days=c.VPIN_ADV_DAYS,
+                  sigma_bars=c.VPIN_SIGMA_BARS, cdf_buckets=c.VPIN_CDF_BUCKETS, flow_buckets=c.VPIN_FLOW_BUCKETS,
+                  min_history=c.VPIN_MIN_HISTORY_BUCKETS)
+        charges = ChargeModel(c)
+        for name in c.UNDERLYINGS:
+            fut = self.master.futures(name, self.today, c.FUT_ROLL_ON_EXPIRY_DAY)
+            df, r = D.fetch_history(self.broker, fut, "FUTIDX", days_back, self.today, self.clock.ts(), oi=False,
+                                    interval=1)
+            if df is None or not len(df):
+                log.error("REPLAY %s: no 1-minute futures history (%s)", name, r.short() if r is not None else "-")
+                continue
+            t0 = time.time()
+            trades, sigs, days = vpin_replay(df, n, c.ENTRY_START, c.ENTRY_END, c.SQUARE_OFF_TIME,
+                                             c.COOLDOWN_CANDLES_AFTER_EXIT, c.MAX_ENTRIES_PER_DAY,
+                                             c.VPIN_EXIT_ON_FLOW_FLIP, c.VPIN_CDF_MIN, c.VPIN_FLOW_MIN, **kw)
+            label = [D.ist_from_epoch(d * 86400).strftime("%Y-%m-%d") for d in days]
+            log.info("REPLAY %s %s: %d one-minute bars, sessions %s .. %s (%d), computed in %.1fs", name, fut.symbol,
+                     len(df), label[0] if label else "-", label[-1] if label else "-", len(days), time.time() - t0)
+            at_entry = {sg[0]: sg for sg in sigs}
+            for t in trades:
+                sg = at_entry.get(t.entry_ts)
+                log.info("REPLAY %s %s %s in %s @ %.2f -> out %s @ %.2f (%s) | %+.1f pts | at entry VPIN pct %s flow %s",
+                         name, D.ist_from_epoch(t.entry_ts).strftime("%Y-%m-%d"), "CE" if t.direction > 0 else "PE",
+                         vp_hhmm(t.entry_ts), t.entry, vp_hhmm(t.exit_ts), t.exit, t.reason, t.points,
+                         fmt(sg[2] * 100, 0) if sg else "-", fmt(sg[3]) if sg else "-")
+            pts = [t.points for t in trades]
+            if pts:
+                won = sum(1 for x in pts if x > 0)
+                gross = 0.5 * sum(pts) * fut.lot_size
+                per = charges.round_trip(100.0 * fut.lot_size, 100.0 * fut.lot_size)
+                log.info("REPLAY %s result: %d trade%s, %d won (%.0f%%), net %+.1f futures pts (avg %+.1f, best %+.1f, "
+                         "worst %+.1f)", name, len(pts), "" if len(pts) == 1 else "s", won, 100.0 * won / len(pts),
+                         sum(pts), sum(pts) / len(pts), max(pts), min(pts))
+                log.info("REPLAY %s rough option P&L: %+.1f pts x 0.5 delta x %d qty = Rs %+.0f before option decay, "
+                         "less est. charges Rs %.0f (Rs %.0f a trade) = Rs %+.0f", name, sum(pts), fut.lot_size, gross,
+                         per * len(pts), per, gross - per * len(pts))
+            else:
+                log.info("REPLAY %s result: no trades", name)
+            parts = []
+            for h in (15, 30, 60):
+                mv = [sg[4][h] for sg in sigs if math.isfinite(sg[4].get(h, float("nan")))]
+                if mv:
+                    parts.append("%d min avg %+.1f pts (right %.0f%%)" % (
+                        h, sum(mv) / len(mv), 100.0 * sum(1 for x in mv if x > 0) / len(mv)))
+            log.info("REPLAY %s signals: %d in the entry window (CE %d / PE %d)%s", name, len(sigs),
+                     sum(1 for sg in sigs if sg[1] > 0), sum(1 for sg in sigs if sg[1] < 0),
+                     "; futures move in the signal's direction after " + ", ".join(parts) if parts else "")
+        log.info("REPLAY done. Futures points only: the option stop, breakeven and trailing are not simulated. "
+                 "Set VPIN_REPLAY_DAYS = 0 to trade.")
+        return True
 
     def load_expiries(self):
         for us in self.u.values():
@@ -726,6 +853,10 @@ class Strategy:
                 if hit:
                     self.close_position("signal exit: %s closed %s EMA9 %.2f" % (
                         us.name, "below" if self.position.direction > 0 else "above", e9))
+                elif self.use_vpin and c.VPIN_EXIT_ON_FLOW_FLIP and vpin_flow_against(
+                        us.vpin, self.position.direction, c.VPIN_FLOW_MIN):
+                    self.close_position("flow exit: %s net flow %+.2f over the last %d VPIN buckets" % (
+                        us.name, us.vpin.flow, c.VPIN_FLOW_BUCKETS))
 
         enabled, why = self.check_kill_switches()
         if not enabled and self.position is not None:
@@ -740,10 +871,12 @@ class Strategy:
             block = "Dhan auth failed"
 
         cands = [ev for ev in evals.values() if ev.aligned]
+        sigs = [s for s in self.signals if s != "S4"]
         for ev in evals.values():
             if not ev.aligned:
                 ev.decision = "NO TRADE"
-                ev.skip = ev.skip or "%s not aligned" % "+".join(s for s in self.signals if s != "S4")
+                ev.skip = ev.skip or ("%s no signal" % sigs[0] if len(sigs) == 1 else
+                                      "%s not aligned" % "+".join(sigs))
         winner = None
         passed = []
         if cands:
@@ -769,11 +902,14 @@ class Strategy:
                 passed = [ev for ev in cands if ev.gate is not None and ev.gate.passed]
             if not block and passed:
                 order = {n: i for i, n in enumerate(c.TIE_BREAK_ORDER)}
-                passed.sort(key=lambda e: (-(e.gate.agree if e.gate is not None else 0), order.get(e.name, 99)))
+                passed.sort(key=lambda e: (-(e.gate.agree if e.gate is not None else 0), -self._vpin_pct(e),
+                                           order.get(e.name, 99)))
                 winner = passed[0]
                 for ev in passed[1:]:
                     if winner.gate is not None:
                         why = "other index won (Kronos %s vs %s)" % (ev.gate.votes(), winner.gate.votes())
+                    elif self.use_vpin:
+                        why = "other index won (VPIN pct %.0f vs %.0f)" % (self._vpin_pct(ev), self._vpin_pct(winner))
                     else:
                         why = "other index won (tie-break order)"
                     ev.decision, ev.skip = "SKIP", why
@@ -792,6 +928,7 @@ class Strategy:
         fut = self.live.close_candle(us.fut.security_id, start)
         spot = self.live.close_candle(us.spot.security_id, start)
         ev = CandleEval(us.name, S.Signal(), S.Signal(), S.Signal())
+        ev.s5 = S.Signal()
         # candles built from ticks (official history replaces them ~40 s later)
         if spot and spot.get("present"):
             us.spot_store.upsert(start, spot["open"], spot["high"], spot["low"], spot["close"], 0, None, "tick")
@@ -800,6 +937,9 @@ class Strategy:
             if not oi:
                 oi = self._quote_oi(us)      # OI snapshot from Market Quote at the close
             us.fut_store.upsert(start, fut["open"], fut["high"], fut["low"], fut["close"], fut["volume"], oi, "tick")
+        if self.use_vpin and us.min_store is not None:      # 1-minute bars of this candle (and late ticks of the last)
+            for m in self.live.minute_bars(us.fut.security_id, start - 300, start + 300):
+                us.min_store.upsert(m["start"], m["open"], m["high"], m["low"], m["close"], m["volume"], None, "tick")
         if self._missing(us, start):         # feed gap / late start: fill older gaps from history
             self.reconcile_history(start, quick=True, only=us)
         if not us.spot_store.has(start) or not us.fut_store.has(start):
@@ -817,12 +957,16 @@ class Strategy:
         vwap = (fut or {}).get("atp") or D.session_vwap(us.fut_store, self.today)
         ev.s3 = S.s3_orderflow(fut, float(fclose[-1]), vwap, c.DELTA_MIN_FRACTION, c.IMBALANCE_BULL,
                                c.IMBALANCE_BEAR, c.MAX_FEED_GAP_SECONDS, c.MIN_DEPTH_SAMPLES)
-        for key, sig in (("s1", ev.s1), ("s2", ev.s2), ("s3", ev.s3)):
+        if self.use_vpin:
+            us.vpin = self.vpin_now(us, start + 300)
+            ev.s5 = s5_vpin(us.vpin, c.VPIN_CDF_MIN, c.VPIN_FLOW_MIN)
+        for key, sig in (("s1", ev.s1), ("s2", ev.s2), ("s3", ev.s3), ("s5", ev.s5)):
             if sig.direction > 0:
                 us.counts[key + "+"] += 1
             elif sig.direction < 0:
                 us.counts[key + "-"] += 1
-        need = [sig for key, sig in (("S1", ev.s1), ("S2", ev.s2), ("S3", ev.s3)) if key in self.signals]
+        need = [sig for key, sig in (("S1", ev.s1), ("S2", ev.s2), ("S3", ev.s3), ("S5", ev.s5))
+                if key in self.signals]
         if need:
             d = need[0].direction
             ev.aligned = d != 0 and all(sig.direction == d for sig in need)
@@ -832,6 +976,11 @@ class Strategy:
         if ev.aligned:
             us.counts["aligned"] += 1
         return ev
+
+    @staticmethod
+    def _vpin_pct(ev):
+        cdf = (ev.s5.values if ev.s5 is not None else {}).get("cdf")
+        return cdf * 100.0 if cdf is not None and math.isfinite(cdf) else 0.0
 
     def _needs_prev(self, start):
         return D.ist_from_epoch(start).time() > D.parse_hhmm(self.cfg.SESSION_START)
@@ -863,17 +1012,31 @@ class Strategy:
                     store.merge_api(df[df.index < b])
                 elif r is not None and not r.ok:
                     log.warning("history refresh %s: %s", contract.symbol, r.short())
+            if self.use_vpin and not quick and us.min_store is not None:
+                df, r = D.fetch_history(self.broker, us.fut, "FUTIDX", 0, self.today, self.clock.ts(), oi=False,
+                                        interval=1)
+                if df is not None and len(df):
+                    us.min_store.merge_api(df[df.index < b])
+                elif r is not None and not r.ok:
+                    log.warning("history refresh %s 1-minute: %s", us.fut.symbol, r.short())
 
     def log_candle(self, bt, ev):
         s1, s2, s3 = ev.s1.values, ev.s2.values, ev.s3.values
         g = ev.gate
+        vp = ""
+        if self.use_vpin and ev.s5 is not None:
+            v = ev.s5.values
+            cdf = v.get("cdf")
+            vp = " | VPIN=%s pct=%s flow=%s S5=%+d(%s)" % (
+                fmt(v.get("vpin"), 3), fmt(cdf * 100 if cdf is not None else None, 0), fmt(v.get("flow")),
+                ev.s5.direction, ev.s5.reason)
         log.info("CANDLE %s %-9s | OI=%s OI_EMA=%s S1=%+d(%s) | close=%s EMA9=%s S2=%+d(%s) | delta=%s vol=%s "
-                 "imb=%s[%s] VWAP=%s fut=%s S3=%+d(%s) | KRONOS votes=%s median=%s%% (%ss) | DECISION=%s | skip=%s",
+                 "imb=%s[%s] VWAP=%s fut=%s S3=%+d(%s)%s | KRONOS votes=%s median=%s%% (%ss) | DECISION=%s | skip=%s",
                  bt.strftime("%H:%M"), ev.name, fmt(s1.get("oi"), 0), fmt(s1.get("oi_ema"), 0), ev.s1.direction,
                  ev.s1.reason, fmt(s2.get("close")), fmt(s2.get("ema9")), ev.s2.direction, ev.s2.reason,
                  fmt(s3.get("delta"), 0), fmt(s3.get("volume"), 0), fmt(s3.get("imbalance"), 3),
                  s3.get("depth_src") or "-", fmt(s3.get("vwap")), fmt(s3.get("fut_close")), ev.s3.direction,
-                 ev.s3.reason, g.votes() if g else "-", fmt(g.median_move_pct, 3) if g and g.ran else "-",
+                 ev.s3.reason, vp, g.votes() if g else "-", fmt(g.median_move_pct, 3) if g and g.ran else "-",
                  fmt(g.elapsed, 1) if g else "-", ev.decision, ev.skip or "-")
 
     # ------------------------------------------------------------------ entry
@@ -1149,9 +1312,10 @@ class Strategy:
                  rk.entries, rk.realized_gross, rk.charges, rk.realized_net(), rk.halt_reason or "no")
         for us in self.u.values():
             k = us.counts
-            log.info("Signals %-9s candles=%d S1 +%d/-%d S2 +%d/-%d S3 +%d/-%d aligned=%d kronos run=%d pass=%d "
+            log.info("Signals %-9s candles=%d S1 +%d/-%d S2 +%d/-%d S3 +%d/-%d%s aligned=%d kronos run=%d pass=%d "
                      "entries=%d", us.name, k["candles"], k["s1+"], k["s1-"], k["s2+"], k["s2-"], k["s3+"],
-                     k["s3-"], k["aligned"], k["kronos_run"], k["kronos_pass"], k["entries"])
+                     k["s3-"], " S5 +%d/-%d" % (k["s5+"], k["s5-"]) if self.use_vpin else "", k["aligned"],
+                     k["kronos_run"], k["kronos_pass"], k["entries"])
         if self.position is not None:
             log.warning("Position still open at EOD report: %s (exchange stop %s)", self.position.contract.symbol,
                         self.position.sl_order_id)
@@ -1183,7 +1347,9 @@ def run(overrides=None):
     except (ValueError, OSError):
         pass
     try:
-        if strat.start():
+        if int(cfg.VPIN_REPLAY_DAYS) > 0:
+            strat.replay_vpin()
+        elif strat.start():
             strat.loop()
     except KeyboardInterrupt:
         log.warning("Interrupted")

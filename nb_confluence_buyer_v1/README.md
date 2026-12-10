@@ -3,6 +3,7 @@
 An intraday options-buying strategy for **Dhan Cloud**, built on Python 3.11, the DhanHQ v2 APIs and the official `dhanhq` SDK.
 
 - **When it trades:** NIFTY 50 or BANKNIFTY, when four independent signals agree on the same closed 5-minute candle.
+  - A fifth signal, **S5 VPIN** (one-sided "toxic" futures order flow), can be used too. `single_file/nb_vpin.py` trades it on its own; see [S5: VPIN](#s5-vpin-flow-toxicity-the-nb_vpinpy-variant).
 - **What it buys:** 1 lot of the at-the-money CE (bullish) or PE (bearish). It never sells options short.
 - **How it protects the trade:**
   - A stop-loss order goes to the exchange right after the fill.
@@ -152,6 +153,7 @@ nb_confluence_buyer_v1/
 ├── data.py              instrument master, NSE calendar, history fetch/parse, candle stores, expiry and ATM pick
 ├── feed.py              market-feed and 20-level-depth WebSockets (binary parser, auto-reconnect), order flow
 ├── signals.py           S1 OI, S2 price vs EMA9, S3 order flow, EMA9 exit rule
+├── vpin.py              S5 VPIN on 1-minute futures bars (BVC, volume buckets, percentile, net flow), replay
 ├── kronos_gate.py       S4: loads Kronos once, runs 10 paths, PASS/FAIL, 60 s timeout, error handling
 ├── kronos_numpy.py      NumPy inference for Kronos-small + Kronos-Tokenizer-base (used on Dhan Cloud)
 ├── orders.py            LIMIT entry, exchange stop, trailing modifies, exits, DRY_RUN simulation
@@ -161,16 +163,18 @@ nb_confluence_buyer_v1/
 ├── requirements.txt     pinned packages for running on your own machine (CPU-only torch)
 ├── requirements-dev.txt requirements.txt + pytest
 ├── model/               vendored official Kronos PyTorch code (MIT licence), used locally when torch is installed
+├── single_file/         the strategy merged into one file, in four variants (section 3)
 ├── tools/
+│   ├── build_single_file.py  rebuilds single_file/ from the modules
 │   ├── download_weights.py   downloads the pinned weights into ./weights
 │   ├── run_local.py          runs the strategy on your own machine
 │   └── weights_local.py      local-only reader: ./weights first, Hugging Face second
-├── tests/               pytest suite with an offline fake of the Dhan API (85 tests)
+├── tests/               pytest suite with an offline fake of the Dhan API (114 tests)
 └── README.md
 ```
 
 > [!IMPORTANT]
-> Upload to Dhan Cloud **only the nine `.py` files in the top folder**.
+> Upload to Dhan Cloud **only the ten `.py` files in the top folder**.
 >
 > `model/`, `tools/` and `tests/` are for running and testing on your own machine:
 > - `model/` needs torch.
@@ -223,17 +227,18 @@ nb_confluence_buyer_v1/
    - every order request and response
    - an EOD SUMMARY at 15:20
 **If Dhan Cloud keeps only one file** (uploaded files disappear, or the run log says `No code found in script data`), use the single-file build instead:
-- There are three single-file strategies in `single_file/`. Each one has all nine modules merged, with the CONFIG block and variable placeholders still at the top. They differ only in four CONFIG lines:
+- There are four single-file strategies in `single_file/`. Each one has all ten modules merged, with the CONFIG block and variable placeholders still at the top. They differ only in a few CONFIG lines:
 
   | File | Entry needs | EMA9 exit | Tag prefix |
   |---|---|---|---|
   | `nb_full_confluence.py` | S1 OI + S2 EMA9 + S3 order flow + S4 Kronos | close against EMA9 | `NBCB1` |
   | `nb_ema_oi.py` | S1 OI + S2 EMA9 (Kronos is not loaded, so it starts faster) | close against EMA9 | `NBEO1` |
   | `nb_kronos_only.py` | S4 Kronos alone; Kronos picks CE (≥7/10 up) or PE (≥7/10 down) | only on a fresh cross of EMA9 | `NBKR1` |
+  | `nb_vpin.py` | S5 VPIN alone; toxic buying → CE, toxic selling → PE | off; exits when the order flow flips instead | `NBVP1` |
 
-  All three keep the same order handling and risk rules: LIMIT entry, exchange stop, breakeven, trail, 15:15 square-off and the ₹2,000 daily cap.
+  All four keep the same order handling and risk rules: LIMIT entry, exchange stop, breakeven, trail, 15:15 square-off and the ₹2,000 daily cap. `nb_vpin.py` also refreshes its candles 50 s after each close instead of 40 s, so it does not hit the history API in the same second as another variant (DH-904).
 - Upload **only one** of these files as the strategy's only file, and delete every other file in the strategy. To run two variants at once, create a separate Dhan strategy for each. Each variant has its own tag prefix, so restart rebuilds never adopt another variant's orders. The daily loss cap is counted per strategy.
-- To rebuild the files after editing the modules, run `python tools/build_single_file.py`. The full variant passes the whole test suite; the other two pass every test that does not depend on the full variant's defaults.
+- To rebuild the files after editing the modules, run `python tools/build_single_file.py`. The full variant passes the whole test suite; the other three pass every test that does not depend on the full variant's defaults.
 
 8. **Go live.** After a clean paper session, set `DRY_RUN` to `false` (or delete the variable) and restart.
 
@@ -351,9 +356,53 @@ How S4 (Kronos) works:
 - Kronos only runs when S1–S3 already agree and no limit blocks the entry, so it rarely runs at all.
 - On one CPU, 10 paths take about 0.3–0.4 s.
 
+### S5: VPIN flow toxicity (the `nb_vpin.py` variant)
+
+VPIN (Volume-Synchronized Probability of Informed Trading; Easley, López de Prado and O'Hara, 2012) measures how one-sided the futures order flow is. When aggressive buyers (or sellers) keep taking far more than the other side, the market makers quoting against them keep losing, and price tends to keep moving that way. A high VPIN says the flow is one-sided; the net flow says which side.
+
+**Does Dhan have the data? Yes, with one gap that VPIN's authors designed around:**
+
+| VPIN needs | On Dhan | What the strategy does |
+|---|---|---|
+| Every trade with its aggressor side (tick-by-tick) | **No.** The feed sends snapshots (last price, last quantity, cumulative volume), not each trade with a buyer/seller flag | Bulk Volume Classification on 1-minute bars (step 1 below), the method the VPIN authors published for bar data |
+| 1-minute futures bars with volume | **Yes.** Intraday history API, `interval=1`, up to 90 days per request. Checked on the December NIFTY future: 374–375 bars a day with volume and OI | 14 calendar days at start-up, then today's bars every 5 minutes |
+| Live volume | **Yes.** Full packets carry the cumulative day volume | Live 1-minute bars from the volume differences, so a short disconnect loses nothing |
+| Volume of the index itself | **No** (no live index volume) | The current-month future |
+
+How S5 is worked out at every 5-minute candle close:
+
+1. **Classify each 1-minute futures bar** (Bulk Volume Classification): buy share = N(ΔP ÷ σ), where ΔP is the bar's price change, σ the standard deviation of the last 375 one-minute changes (one session) and N the normal distribution. A bar that rose by one σ counts as 84% buying; the overnight gap is never counted as flow.
+2. **Fill equal-volume buckets** of about 1/50 of a session's volume:
+   - Past sessions are split by their own volume, so each has exactly 50 buckets.
+   - Today uses the average of the previous 5 sessions, but never less than yesterday's volume.
+   - For the NIFTY future (about 2–5 million units a day) a bucket is roughly 40,000–100,000 units, about 7–8 minutes of trading.
+3. **VPIN** = Σ |buy − sell| ÷ Σ volume over the last 25 buckets (about half a session). 0 = balanced, 1 = all one way.
+4. **Percentile:** that VPIN against the last 500 buckets (about 10 sessions); at least 100 are needed.
+5. **Net flow:** (buy − sell) ÷ volume over the last 5 buckets, all of them from today.
+
+| S5 | When |
+|---|---|
+| **+1 (buy CE)** | VPIN percentile ≥ 80 and net flow ≥ +0.15 ("toxic buying") |
+| **−1 (buy PE)** | VPIN percentile ≥ 80 and net flow ≤ −0.15 ("toxic selling") |
+| 0 | Otherwise; also until 5 buckets have filled today (usually 15–30 minutes after the open), and when no futures bars have come for 10 minutes |
+
+- **Exit:** besides the stop, breakeven, trail and 15:15 square-off, a position is closed when the net flow of the last 5 buckets turns 0.15 or more against it (`flow exit` in the logs). `nb_vpin.py` switches the EMA9 exit off.
+- **Both indices signal:** the higher VPIN percentile wins.
+- **Data refresh:** live 1-minute bars come from the feed. About 50 s after each candle, the official 1-minute bars replace them, which costs one extra history call per index every 5 minutes.
+- **Cost of the computation:** about 10–25 ms per index per candle.
+- **On pure noise** (random, balanced flow in a simulation), S5 still fires on about 4% of candles. A percentile always has a top 20%, and the net-flow test removes most but not all of it.
+
+**Replay it on Dhan's own history before paper trading** (`VPIN_REPLAY_DAYS`):
+1. Set `VPIN_REPLAY_DAYS = 10` in the CONFIG block and run the strategy once, at any time, even after market hours.
+2. Instead of trading, it fetches the 1-minute futures history and walks every 5-minute candle of the last 10 sessions with the live rules: entry window, 2 entries a day, cooldown, flow exit, square-off. It never looks at a bar before that bar has closed.
+3. It logs each trade in futures points, a summary, a rough option P&L (0.5 delta × lot, less estimated charges) and how far the futures moved 15, 30 and 60 minutes after each signal. Then it stops, usually within a minute or two. It places no orders and opens no feed.
+4. Set it back to `0` to trade.
+
+The option's own stop, breakeven and trail are not simulated, so treat the replay as a check of the signal, not of the full P&L.
+
 ### Choosing between NIFTY and BANKNIFTY, and entry limits
 
-- If both indices pass, the one with the higher Kronos agreement wins. A tie goes to NIFTY.
+- If both indices pass, the one with the higher Kronos agreement wins (without Kronos and with S5, the higher VPIN percentile). A tie goes to NIFTY.
 - Entries are allowed only on candles closing between 09:30 and 14:30 IST.
 - At most 1 open position and 2 entries per day.
 - After any exit, the strategy waits one full candle before a new entry.
@@ -412,7 +461,7 @@ All settings are flat assignments in the CONFIG block at the top of `main.py`, s
 |---|---|---|---|
 | Run | `DRY_RUN` | `False` | `True` logs simulated fills; no orders |
 | | `TAG_PREFIX` | `"NBCB1"` | Correlation-ID prefix, used to find this strategy's own orders after a restart |
-| Strategy | `SIGNALS` | `["S1","S2","S3","S4"]` | Entry signals that must agree; any non-empty subset. Without S4, Kronos is not loaded. With S4 alone, Kronos picks the direction. |
+| Strategy | `SIGNALS` | `["S1","S2","S3","S4"]` | Entry signals that must agree; any non-empty subset of S1–S5. Without S4, Kronos is not loaded. With S4 alone, Kronos picks the direction. |
 | | `EMA_EXIT_MODE` | `"close"` | `close`: exit when the index closes against EMA9. `cross`: exit only on a fresh cross. `off`: no EMA9 exit. |
 | Instruments | `UNDERLYINGS` | NIFTY, BANKNIFTY | Index names in Dhan's instrument master |
 | | `TIE_BREAK_ORDER` | NIFTY first | Winner when Kronos agreement is equal |
@@ -433,6 +482,13 @@ All settings are flat assignments in the CONFIG block at the top of `main.py`, s
 | | `KRONOS_MIN_AGREE` / `KRONOS_MIN_MEDIAN_MOVE_PCT` | `7` / `0.10` | Pass rule |
 | | `KRONOS_TIMEOUT_SECONDS` | `60` | Slower → no trade this candle |
 | | `KRONOS_*_REVISION`, `KRONOS_*_SHA256` | pinned | Exact weights the strategy accepts |
+| S5 | `VPIN_BUCKETS_PER_DAY` / `VPIN_WINDOW_BUCKETS` | `50` / `25` | Buckets per session; buckets in each VPIN value |
+| | `VPIN_ADV_DAYS` / `VPIN_SIGMA_BARS` | `5` / `375` | Sessions averaged for today's bucket size; 1-minute changes behind σ |
+| | `VPIN_HISTORY_DAYS` | `14` | Calendar days of 1-minute futures history loaded at start-up |
+| | `VPIN_CDF_MIN` / `VPIN_CDF_BUCKETS` / `VPIN_MIN_HISTORY_BUCKETS` | `0.80` / `500` / `100` | Percentile needed, buckets it is measured against, minimum history |
+| | `VPIN_FLOW_BUCKETS` / `VPIN_FLOW_MIN` | `5` / `0.15` | Net flow window and the minimum for a signal (and for the flow exit) |
+| | `VPIN_EXIT_ON_FLOW_FLIP` | `True` | Exit when the net flow turns against the position |
+| | `VPIN_REPLAY_DAYS` | `0` | Above 0: replay S5 over that many past sessions instead of trading, then stop |
 | Risk | `MAX_OPEN_POSITIONS` / `MAX_ENTRIES_PER_DAY` | `1` / `2` | |
 | | `COOLDOWN_CANDLES_AFTER_EXIT` | `1` | Full candles to wait after an exit |
 | | `DAILY_LOSS_CAP` | `2000.0` | ₹; realised + open MTM + charges |
@@ -488,6 +544,25 @@ Signals BANKNIFTY candles=1 S1 +0/-0 S2 +0/-0 S3 +0/-0 aligned=0 kronos run=0 pa
 - VWAP and the futures close
 - the Kronos votes, median move and time taken
 - the decision, and the reason for any skip
+
+With S5 (`nb_vpin.py`), the CANDLE line also carries VPIN, its percentile, the net flow and S5's verdict, and a flow exit names the flow that triggered it:
+
+```
+CANDLE 10:05 NIFTY     | ... S3=-1(delta, depth and VWAP agree) | VPIN=0.477 pct=100 flow=-0.74 S5=-1(toxic selling: VPIN pct 100, net flow -0.74) | KRONOS votes=- median=-% (-s) | DECISION=ENTER PE | skip=-
+CANDLE 10:05 BANKNIFTY | ... | VPIN=0.142 pct=3 flow=0.01 S5=+0(VPIN pct 3 < 80: flow not toxic) | KRONOS votes=- median=-% (-s) | DECISION=NO TRADE | skip=S5 no signal
+TRADE CLOSED #1 NIFTY NIFTY-Dec2026-26000-PE qty=65 entry=100.00 exit=96.95 gross=-198.25 charges=62.23 net=-260.48 | day net=-260.48 | flow exit: NIFTY net flow +0.54 over the last 5 VPIN buckets
+```
+
+A replay (`VPIN_REPLAY_DAYS`) logs lines like these (from the offline test's made-up data, not a real result):
+
+```
+REPLAY NIFTY NIFTY-Dec2026-FUT: 5325 one-minute bars, sessions 2026-12-03 .. 2026-12-07 (3), computed in 0.7s
+REPLAY NIFTY 2026-12-07 PE in 09:40 @ 25900.00 -> out 10:30 @ 25700.00 (end of data) | +200.0 pts | at entry VPIN pct 100 flow -0.96
+REPLAY NIFTY result: 1 trade, 1 won (100%), net +200.0 futures pts (avg +200.0, best +200.0, worst +200.0)
+REPLAY NIFTY rough option P&L: +200.0 pts x 0.5 delta x 65 qty = Rs +6500 before option decay, less est. charges Rs 63 (Rs 63 a trade) = Rs +6437
+REPLAY NIFTY signals: 11 in the entry window (CE 0 / PE 11); futures move in the signal's direction after 15 min avg +60.0 pts (right 100%), 30 min avg +120.0 pts (right 100%)
+REPLAY BANKNIFTY result: no trades
+```
 
 **Signals line** (at the end of the day): how often each signal fired in each direction.
 
@@ -582,6 +657,12 @@ python tools/run_local.py --dry-run --set DAILY_LOSS_CAP=1500 --set KRONOS_ENGIN
 - **Lot sizes and NSE holidays change over time.** Lot sizes are read from the master every day. The holiday list needs a yearly update.
 - **Dhan Cloud's AI code scanner can be inconsistent.** Re-save and deploy again before changing code.
 - **The strategy keeps nothing on disk** (Dhan Cloud doesn't allow it). After a restart, today's state comes back from Dhan's order book and positions; earlier days are not needed.
+- **VPIN (S5) is an estimate from 1-minute bars, not from classified trades.** Dhan has no tick-by-tick trade feed with the aggressor side, so the buy/sell split comes from each bar's price change. Studies of VPIN disagree on how well it predicts; Andersen and Bondarenko (2014) found much of its signal follows volume and volatility. Replay it (`VPIN_REPLAY_DAYS`) and paper-trade it before trusting it.
+- **Around the monthly expiry,** futures volume moves to the next contract.
+  - From the expiry day the strategy uses next month's future, whose earlier sessions traded far less. For example, the December NIFTY future traded 1.6 M on 18 Nov, 4.6 M on 20 Nov and 7.4 M on the 23 Nov expiry day, then about 2–5 M a day.
+  - Past sessions are therefore sized by their own volume, which keeps the VPIN history comparable. A simulation of a roll with the older 5-day-average sizing gave almost no signals for two weeks after expiry.
+  - Today's bucket size still comes from earlier sessions, so on the expiry day and the day after, VPIN can read a little high or low.
+- **S5 needs history:** with no 1-minute history (a new contract, or the API failing at start-up) it stays at 0 and logs why. The live bars build it up again over the following sessions.
 
 ---
 
@@ -598,6 +679,11 @@ python tools/run_local.py --dry-run --set DAILY_LOSS_CAP=1500 --set KRONOS_ENGIN
 - orders, Super Order, historical data, market quote, option chain
 - live market feed, 20-level depth
 - funds, positions, kill switch
+
+**VPIN:**
+- Easley, López de Prado and O'Hara (2012), "Flow Toxicity and Liquidity in a High-Frequency World", *Review of Financial Studies* 25(5).
+- Easley, López de Prado and O'Hara (2016), "Discerning Information from Trade Data", *Journal of Financial Economics* 120(2) (Bulk Volume Classification).
+- Andersen and Bondarenko (2014), "VPIN and the Flash Crash", *Journal of Financial Markets* 17 (a critique).
 
 **Code and models:**
 - DhanHQ Python SDK: https://github.com/dhan-oss/DhanHQ-py (`dhanhq==2.3.0`)

@@ -30,12 +30,14 @@ def fail(code, message, http_status=400):
 
 
 class FakeDhan:
-    def __init__(self, clock, today, history=None, expiries=None, chains=None, funds=100000.0, history_oi=True):
+    def __init__(self, clock, today, history=None, expiries=None, chains=None, funds=100000.0, history_oi=True,
+                 history1=None):
         self.clock = clock
         self.history_oi = history_oi          # False: the history API ignores oi=True (no open_interest)
         self.today = today
         self.dhan_http = SimpleNamespace(timeout=60, _parse_response=lambda r: r)
         self.history = history or {}          # security_id -> dict(starts, open, high, low, close, volume, oi)
+        self.history1 = history1 or {}        # security_id -> 1-minute bars, same shape (interval=1 requests)
         self.hist_until = None                # epoch: candles starting at/after this are not "published" yet
         self.expiries = expiries or {}        # underlying security_id -> [iso dates]
         self.chains = chains or {}            # underlying security_id -> chain payload
@@ -260,8 +262,9 @@ class FakeDhan:
     # ---------------------------------------------------------- market data
     def intraday_minute_data(self, security_id, exchange_segment, instrument_type, from_date, to_date, interval=1,
                              oi=False):
-        self._log("intraday_minute_data", security_id=security_id, instrument=instrument_type, oi=oi)
-        h = self.history.get(str(security_id))
+        self._log("intraday_minute_data", security_id=security_id, instrument=instrument_type, oi=oi,
+                  interval=interval)
+        h = (self.history1 if int(interval) == 1 else self.history).get(str(security_id))
         if not h:
             return fail("DH-907", "no data")
         lo = D.epoch_from_ist(datetime.fromisoformat(from_date + "T00:00:00"))
@@ -297,6 +300,44 @@ class FakeDhan:
                                     "depth": {"buy": [{"price": bid, "quantity": 650, "orders": 3}],
                                               "sell": [{"price": ask, "quantity": 650, "orders": 3}]}}
         return wrapped(out)
+
+
+def make_minute_history(cal, today, sessions, price, step, vol, today_until=None, today_step=0.0, today_vol=None,
+                        seed=7, end_price=None):
+    """1-minute futures bars: `sessions` earlier trading days of balanced flow (each bar moves +step or
+    -step at random), then today's bars from 09:15 up to (not including) `today_until` ("HH:MM"),
+    each moving `today_step`. `end_price` shifts every price so the last close is that price.
+    Returns the same dict shape as make_history (oi all zero)."""
+    rng = np.random.default_rng(seed)
+    days, d = [], today - timedelta(days=1)
+    while len(days) < sessions:
+        if cal.is_trading_day(d):
+            days.append(d)
+        d -= timedelta(days=1)
+    rows = []
+    px = float(price)
+
+    def bar(t, move, v):
+        nonlocal px
+        op, px = px, px + move
+        rows.append((int(D.epoch_from_ist(t)), op, max(op, px) + 0.05, min(op, px) - 0.05, px, float(v)))
+
+    for day in days[::-1]:
+        t0 = datetime.combine(day, datetime.min.time()) + timedelta(hours=9, minutes=15)
+        for i in range(375):
+            bar(t0 + timedelta(minutes=i), step if rng.random() < 0.5 else -step, vol)
+    if today_until:
+        t = datetime.combine(today, datetime.min.time()) + timedelta(hours=9, minutes=15)
+        hh, mm = (int(x) for x in today_until.split(":"))
+        end = datetime.combine(today, datetime.min.time()) + timedelta(hours=hh, minutes=mm)
+        while t < end:
+            bar(t, today_step, vol if today_vol is None else today_vol)
+            t += timedelta(minutes=1)
+    a = np.array(rows, dtype=float)
+    if end_price is not None:
+        a[:, 1:5] += float(end_price) - a[-1, 4]
+    return {"starts": [int(x) for x in a[:, 0]], "open": a[:, 1], "high": a[:, 2], "low": a[:, 3],
+            "close": a[:, 4], "volume": a[:, 5], "oi": np.zeros(len(a))}
 
 
 def make_history(cal, end_start, n, close_fn, oi_fn, vol=150000.0):

@@ -10,7 +10,9 @@ feed.py - DhanHQ v2 WebSocket feeds and live per-candle state.
 * LiveState: latest quote per instrument + one open "bucket" per 5-min candle
   per instrument with OHLC, volume, buy/sell-classified volume (quote rule with
   tick-rule fallback), 1-second depth samples, OI and ATP (the exchange's
-  session VWAP) at candle close.
+  session VWAP) at candle close; plus 1-minute OHLCV bars of the futures (for
+  VPIN). Bar volume comes from the cumulative day volume in each packet, so a
+  short disconnect loses no volume: it lands in the first minute after it.
 
 Both feeds run in daemon threads, reconnect with backoff and re-subscribe.
 Packets can arrive stacked in one WebSocket message; we split by packet size.
@@ -157,7 +159,8 @@ class Bucket:
 class Inst:
     __slots__ = ("security_id", "segment", "flow", "ltp", "ltt", "atp", "volume", "oi", "total_buy",
                  "total_sell", "bids", "asks", "d20_bid", "d20_ask", "d20_bid_ts", "d20_ask_ts",
-                 "bid_ts", "last_trade_px", "last_side", "recv_ts", "packets", "buckets", "connected_since")
+                 "bid_ts", "last_trade_px", "last_side", "recv_ts", "packets", "buckets", "minutes",
+                 "connected_since")
 
     def __init__(self, security_id, segment, flow):
         self.security_id = security_id
@@ -174,6 +177,7 @@ class Inst:
         self.recv_ts = 0.0
         self.packets = 0
         self.buckets = {}
+        self.minutes = {}             # minute start -> [open, high, low, close, volume] (futures only)
         self.connected_since = None
 
 
@@ -323,6 +327,8 @@ class LiveState:
             b.price(ltp)
             it.last_trade_px = ltp
             it.last_side = side
+            if it.flow:
+                self._minute(it, ev, ltp, dv)
         if ltp > 0:
             it.ltp = ltp
         it.ltt = p.get("ltt")
@@ -339,6 +345,20 @@ class LiveState:
         if p.get("bids"):
             it.bids, it.asks = p["bids"], p["asks"]
             it.bid_ts = recv
+
+    @staticmethod
+    def _minute(it, ev, px, dv):
+        m = int(ev // 60) * 60
+        mb = it.minutes.get(m)
+        if mb is None:
+            mb = it.minutes[m] = [px, px, px, px, 0.0]
+            if len(it.minutes) > 30:
+                for k in sorted(it.minutes)[:-30]:
+                    del it.minutes[k]
+        mb[1] = max(mb[1], px)
+        mb[2] = min(mb[2], px)
+        mb[3] = px
+        mb[4] += dv
 
     def on_depth20_packets(self, packets, recv=None):
         recv = self.clock.ts() if recv is None else recv
@@ -440,6 +460,15 @@ class LiveState:
 
     def stop(self):
         self._stop.set()
+
+    def minute_bars(self, security_id, since, before):
+        """Closed 1-minute bars (start >= since, start + 60 <= before), oldest first; bars stay available."""
+        with self.lock:
+            it = self.inst.get(str(security_id))
+            if it is None:
+                return []
+            return [{"start": m, "open": b[0], "high": b[1], "low": b[2], "close": b[3], "volume": b[4]}
+                    for m, b in sorted(it.minutes.items()) if m >= since and m + 60 <= before]
 
     def close_candle(self, security_id, start):
         """Pop the bucket for candle `start` and summarise it."""

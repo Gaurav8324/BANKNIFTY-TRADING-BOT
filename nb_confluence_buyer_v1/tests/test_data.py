@@ -146,3 +146,12 @@ def test_fetch_history_dates():
     c = D.Contract("58875", "NSE_FNO", "FUTIDX", "NIFTY-Dec2026-FUT", "", "NIFTY", 65, 0.1)
     df, r = D.fetch_history(B(), c, "FUTIDX", 12, date(2026, 12, 7), _starts(n=3)[-1] + 300, oi=True)
     assert len(df) == 3 and calls["frm"] == "2026-11-25" and calls["to"] == "2026-12-08" and calls["oi"]
+
+
+def test_parse_intraday_one_minute_bars_closed_filter():
+    t0 = D.epoch_from_ist(datetime.fromisoformat("2026-12-07T09:15:00"))
+    st = [int(t0 + 60 * i) for i in range(10)]
+    df = D.parse_intraday(_payload(st, oi=False), now_ts=st[-1] + 30, closed_only=True, bar_seconds=60)
+    assert len(df) == 9                                         # the 09:24 bar is still forming
+    df = D.parse_intraday(_payload(st, oi=False), now_ts=st[-1] + 60, closed_only=True, bar_seconds=60)
+    assert len(df) == 10

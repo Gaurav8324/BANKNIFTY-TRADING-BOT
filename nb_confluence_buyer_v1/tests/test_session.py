@@ -15,7 +15,7 @@ import feed as F
 import main
 from broker import Broker
 from conftest import FIXTURES
-from fake_dhan import FakeDhan, make_history
+from fake_dhan import FakeDhan, make_history, make_minute_history
 from kronos_gate import GateResult
 from orders import OrderManager
 from test_feed import FakeClock, full, ticker
@@ -63,7 +63,7 @@ class StubGate:
 
 class Harness:
     def __init__(self, dry=False, trading="true", gate=None, pre_orders=None, pre_net=None, tweak=None,
-                 history_oi=True, **over):
+                 history_oi=True, minutes=None, **over):
         cfg = main.build_config(dict(FAST, CLIENT_ID="1000000001", ACCESS_TOKEN="test-token", DRY_RUN=dry,
                                      TRADING_ENABLED_VAR=trading, **over))
         self.cfg = cfg
@@ -93,9 +93,11 @@ class Harness:
             chains[spot.security_id] = {"last_price": sp + 7.0, "oc": oc}
         if tweak is not None:
             tweak(hist, m)
+        hist1 = {m.futures(name, TODAY).security_id: make_minute_history(s.cal, TODAY, **kw)
+                 for name, kw in (minutes or {}).items()}           # 1-minute futures bars (VPIN)
         self.dhan = FakeDhan(self.clock, TODAY, history=hist, chains=chains,
                              expiries={"13": ["2026-12-08", "2026-12-15"], "25": ["2026-12-29", "2027-01-25"]},
-                             history_oi=history_oi)
+                             history_oi=history_oi, history1=hist1)
         self.dhan.hist_until = at("10:00:00")
         for o in pre_orders or []:
             self.dhan.orders[o["orderId"]] = o
@@ -569,4 +571,102 @@ def test_variant_kronos_only_no_direction_no_trade(caplog):
 
 def test_bad_signals_setting_is_rejected():
     with pytest.raises(ValueError):
-        main.Strategy(main.build_config(dict(SIGNALS=["S5"])))
+        main.Strategy(main.build_config(dict(SIGNALS=["S9"])))
+
+
+# ------------------------------------------------------------------ VPIN variant
+VPIN = dict(SIGNALS=["S5"], EMA_EXIT_MODE="off")
+
+
+def vpin_minutes(nifty_step, bank_step=0.0):
+    """1-minute futures history: ten balanced sessions (2.0M a day -> 40,000 per bucket), then today's
+    bars up to 09:58 moving `*_step` each, ending at the live feed's starting price."""
+    base = dict(sessions=10, step=2.0, vol=5333.0, today_until="09:58", today_vol=5333.0)
+    return {"NIFTY": dict(base, price=26000.0, today_step=nifty_step, end_price=FUT["NIFTY"]),
+            "BANKNIFTY": dict(base, price=59000.0, today_step=bank_step, end_price=FUT["BANKNIFTY"] * (1 - 0.0012))}
+
+
+def test_variant_vpin_toxic_selling_buys_put(caplog):
+    caplog.set_level("INFO")
+    gate = StubGate()
+    h = Harness(gate=gate, minutes=vpin_minutes(-4.0), **VPIN)
+    # 14 calendar days back = 9 sessions (24 Nov is a holiday) + today's 43 bars
+    assert "NIFTY VPIN warm-up: 3418 one-minute futures bars, 9 sessions, bucket 39998" in caplog.text
+    h.start()
+    prime_option_book(h)
+    h.candle(at("10:00:00"), {"NIFTY": -1, "BANKNIFTY": 0})     # heavy selling on NIFTY, BANKNIFTY flat
+    h.evaluate(at("10:05:00"))
+    pos = h.s.position
+    assert pos is not None and pos.underlying == "NIFTY" and pos.side == "PE", caplog.text[-3000:]
+    assert "S5=-1(toxic selling: VPIN pct 100" in caplog.text
+    assert "BANKNIFTY | " in caplog.text and "S5 no signal" in caplog.text
+    assert gate.calls == []                                     # Kronos is not part of this variant
+    us = h.s.u["NIFTY"]
+    assert us.vpin.ready and us.vpin.flow < -0.5 and us.min_store.df["src"].iloc[-1] == "tick"
+    h.s.eod_summary()
+    assert "S5 +0/-1" in caplog.text
+
+
+def test_variant_vpin_flow_flip_exit(caplog):
+    caplog.set_level("INFO")
+    h = Harness(minutes=vpin_minutes(-4.0), **VPIN)
+    h.start()
+    prime_option_book(h)
+    h.candle(at("10:00:00"), {"NIFTY": -1, "BANKNIFTY": 0})
+    h.evaluate(at("10:05:00"))
+    assert h.s.position is not None and h.s.position.side == "PE"
+    h.option_market(101.0)
+    h.manage()
+    h.candle(at("10:05:00"), {"NIFTY": +1, "BANKNIFTY": 0})     # the flow turns to heavy buying
+    h.option_market(97.0, bid=96.95)
+    h.evaluate(at("10:10:00"))
+    assert h.s.position is None, caplog.text[-3000:]
+    t = h.s.risk.trades[0]
+    assert t.exit_reason.startswith("flow exit: NIFTY net flow +") and t.exit_price == pytest.approx(96.95)
+    assert len(h.orders("BUY")) == 1                            # no re-entry on the flip candle
+
+
+def test_variant_vpin_balanced_flow_no_trade(caplog):
+    caplog.set_level("INFO")
+    h = Harness(minutes=vpin_minutes(0.0), **VPIN)
+    h.start()
+    prime_option_book(h)
+    h.candle(at("10:00:00"), {"NIFTY": 0, "BANKNIFTY": 0})
+    h.evaluate(at("10:05:00"))
+    assert h.s.position is None and not h.orders("BUY")
+    assert "flow not toxic" in caplog.text
+
+
+def test_variant_vpin_waits_without_minute_history(caplog):
+    caplog.set_level("INFO")
+    h = Harness(**VPIN)                                         # the history API has no 1-minute bars
+    assert "VPIN: 1-minute futures history unavailable" in caplog.text
+    h.start()
+    prime_option_book(h)
+    h.candle(at("10:00:00"), {"NIFTY": -1, "BANKNIFTY": 0})
+    h.evaluate(at("10:05:00"))
+    assert h.s.position is None and "VPIN warm-up: no earlier session to size the buckets" in caplog.text
+
+
+def test_variant_vpin_one_minute_reconcile_replaces_tick_bars():
+    h = Harness(minutes=vpin_minutes(-4.0), **VPIN)
+    h.start()
+    h.candle(at("10:00:00"), {"NIFTY": -1, "BANKNIFTY": 0})
+    h.evaluate(at("10:05:00"))
+    us = h.s.u["NIFTY"]
+    assert (us.min_store.df.loc[at("10:00:00"):, "src"] == "tick").all()
+    sid = us.fut.security_id
+    h1 = h.dhan.history1[sid]                                    # Dhan publishes the 10:00-10:04 bars
+    for k in range(5):
+        st = int(at("10:00:00")) + 60 * k
+        h1["starts"].append(st)
+        for col, val in (("open", 26090.0), ("high", 26091.0), ("low", 26089.0), ("close", 26090.0),
+                         ("volume", 40000.0), ("oi", 0.0)):
+            h1[col] = list(h1[col]) + [val]
+    h.dhan.hist_until = at("10:05:00")
+    h.clock.t = at("10:05:50")
+    h.s.reconcile_history(int(at("10:05:00")))
+    df = us.min_store.df.loc[at("10:00:00"):]
+    assert len(df) == 5 and (df["src"] == "api").all() and (df["volume"] == 40000.0).all()
+    calls = [kw for name, kw in h.dhan.calls if name == "intraday_minute_data" and kw["interval"] == 1]
+    assert len(calls) == 2 * 2                                  # warm-up + reconcile, both indices

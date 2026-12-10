@@ -252,7 +252,7 @@ def epoch_shift(starts):
     return 0
 
 
-def parse_intraday(payload, now_ts=None, closed_only=True):
+def parse_intraday(payload, now_ts=None, closed_only=True, bar_seconds=CANDLE_SECONDS):
     """Dhan /charts/intraday arrays -> DataFrame indexed by candle start (UTC epoch seconds)."""
     if not isinstance(payload, dict) or not payload.get("timestamp"):
         return pd.DataFrame(columns=CANDLE_COLS)
@@ -275,12 +275,12 @@ def parse_intraday(payload, now_ts=None, closed_only=True):
     df = df[~df.index.duplicated(keep="last")].sort_index()
     df = df.dropna(subset=["open", "high", "low", "close"])
     if closed_only and now_ts is not None:
-        df = df[df.index + CANDLE_SECONDS <= now_ts + 0.001]
+        df = df[df.index + bar_seconds <= now_ts + 0.001]
     return df
 
 
 class CandleStore:
-    """Closed 5-min candles of one instrument, keyed by candle start epoch."""
+    """Closed candles (5-min; 1-min for VPIN) of one instrument, keyed by candle start epoch."""
 
     def __init__(self, name, max_rows=3000):
         self.name = name
@@ -372,7 +372,7 @@ def fetch_history(broker, contract, instrument, days_back, today, now_ts, oi, in
     r = broker.intraday(contract.security_id, contract.segment, instrument, frm, to, interval=interval, oi=oi)
     if not r.ok:
         return None, r
-    return parse_intraday(r.data, now_ts=now_ts, closed_only=True), r
+    return parse_intraday(r.data, now_ts=now_ts, closed_only=True, bar_seconds=60 * int(interval)), r
 
 
 # --------------------------------------------------------------------------- #

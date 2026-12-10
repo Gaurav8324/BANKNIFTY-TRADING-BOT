@@ -15,7 +15,7 @@ import data as D
 import kronos_gate as KG
 import main
 from conftest import FIXTURES
-from fake_dhan import FakeDhan, make_history
+from fake_dhan import FakeDhan, make_history, make_minute_history
 
 
 class FastClock(D.Clock):
@@ -64,11 +64,11 @@ def offline(monkeypatch):
         for c in (m.spot(name), m.futures(name, today.date())):
             hist[c.security_id] = make_history(cal, datetime(2026, 12, 7, 15, 5), 450, lambda i, n, px=px: px,
                                                lambda i, n: 1e7)
-    holder = {}
+    holder = {"hist1": {}, "cal": cal, "master": m, "today": today.date()}
 
     def fake_sdk(context):
         holder["dhan"] = FakeDhan(FastClock(), today.date(), history=hist,
-                                  expiries={"13": ["2026-12-08"], "25": ["2026-12-29"]})
+                                  expiries={"13": ["2026-12-08"], "25": ["2026-12-29"]}, history1=holder["hist1"])
         return holder["dhan"]
 
     sdk = types.ModuleType("dhanhq")
@@ -126,3 +126,21 @@ def test_placeholders_resolve():
     assert main.as_bool("FALSE") is False and main.as_bool("yes") is True and main.as_bool("maybe") is None
     cfg = main.build_config()
     assert cfg.DRY_RUN is False and cfg.DAILY_LOSS_CAP == 2000.0 and cfg.KRONOS_PATHS == 10
+
+
+def test_vpin_replay_mode_reports_and_never_trades(offline, capsys):
+    m, cal, today = offline["master"], offline["cal"], offline["today"]
+    # earlier sessions without any price change (no flow either way), then NIFTY sells off until 10:30
+    offline["hist1"][m.futures("NIFTY", today).security_id] = make_minute_history(
+        cal, today, 20, 26000.0, 0.0, 2000.0, today_until="10:30", today_step=-4.0, today_vol=3000.0)
+    offline["hist1"][m.futures("BANKNIFTY", today).security_id] = make_minute_history(
+        cal, today, 20, 59000.0, 0.0, 2000.0, today_until="15:10", today_vol=2000.0)
+    out = run_and_capture(capsys, SIGNALS=["S5"], VPIN_REPLAY_DAYS=3)
+    assert "VPIN REPLAY of the last 3 sessions" in out
+    assert "REPLAY NIFTY 2026-12-07 PE in 09:40 @" in out and "(end of data)" in out
+    assert "REPLAY NIFTY result: 1 trade, 1 won (100%)" in out and "REPLAY NIFTY rough option P&L" in out
+    assert "REPLAY BANKNIFTY result: no trades" in out
+    assert "REPLAY done." in out and "warm-up" not in out and "EOD SUMMARY" not in out
+    calls = offline["dhan"].calls
+    assert {c[0] for c in calls} <= {"intraday_minute_data", "get_fund_limits"}
+    assert all(kw["interval"] == 1 for name, kw in calls if name == "intraday_minute_data")

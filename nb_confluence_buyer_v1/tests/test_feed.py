@@ -185,3 +185,25 @@ def test_quote_reader(live):
     clock.t = at("10:00:03")
     ltp, bid, ask, age = st.quote("58875")
     assert ltp == pytest.approx(26100.0) and bid == pytest.approx(26099.9, abs=1e-3) and age == pytest.approx(2.0)
+
+
+def test_minute_bars_for_vpin_from_cumulative_volume(live):
+    st, clock = live
+    start = at("10:00:00")
+    feed_at(st, clock, start + 0.5, full(58875, 26100.0, int(start), 1000))      # seeds the cumulative volume
+    feed_at(st, clock, start + 10, full(58875, 26101.0, int(start + 10), 1300))
+    feed_at(st, clock, start + 50, full(58875, 26099.0, int(start + 50), 1500))
+    feed_at(st, clock, start + 70, full(58875, 26104.0, int(start + 70), 1650))
+    st.on_connected(False)                                                        # 40 s outage ...
+    st.on_connected(True)
+    feed_at(st, clock, start + 115, full(58875, 26098.0, int(start + 115), 2650))  # ... its volume is not lost
+    feed_at(st, clock, start + 130, full(58875, 26097.0, int(start + 130), 2700))
+    feed_at(st, clock, start + 140, ticker(13, 26000.0, int(start + 140)))         # index ticks build no bars
+    bars = st.minute_bars("58875", start, start + 120)
+    assert [b["start"] for b in bars] == [start, start + 60]                     # 10:02 still open
+    assert bars[0]["volume"] == 500 and bars[0]["open"] == 26101.0 and bars[0]["close"] == 26099.0
+    assert bars[0]["high"] == 26101.0 and bars[0]["low"] == 26099.0
+    assert bars[1]["volume"] == 1150 and bars[1]["close"] == 26098.0
+    assert st.minute_bars("58875", start + 60, start + 180)[-1]["volume"] == 50
+    assert st.minute_bars("13", start, start + 180) == []
+    assert len(st.minute_bars("58875", start, start + 120)) == 2                  # reading does not consume

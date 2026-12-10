@@ -1,12 +1,13 @@
 """
-tools/build_single_file.py - merge the nine strategy modules into ONE main.py.
+tools/build_single_file.py - merge the ten strategy modules into ONE main.py.
 
 For Dhan Cloud setups where only a single script is kept (uploads of extra
-files go missing). Builds three variants of the same tested code into single_file/:
+files go missing). Builds four variants of the same tested code into single_file/:
 
     nb_full_confluence.py   S1 OI + S2 EMA9 + S3 order flow + S4 Kronos (the original)
     nb_ema_oi.py            S1 OI + S2 EMA9 only (no order flow, no Kronos)
     nb_kronos_only.py       S4 Kronos only (Kronos picks CE or PE), EMA9 exit on a fresh cross
+    nb_vpin.py              S5 VPIN only (toxic order flow picks CE or PE), exit when the flow flips
 
 Upload just ONE of them as the strategy's only file.
 
@@ -20,8 +21,8 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ORDER = ["risk", "signals", "broker", "data", "feed", "kronos_numpy", "kronos_gate", "orders"]
-INTRA = re.compile(r"^(import (data|signals) as [DS]|from (risk|signals|broker|data|feed|kronos_numpy|"
+ORDER = ["risk", "signals", "vpin", "broker", "data", "feed", "kronos_numpy", "kronos_gate", "orders"]
+INTRA = re.compile(r"^(import (data|signals) as [DS]|from (risk|signals|vpin|broker|data|feed|kronos_numpy|"
                    r"kronos_gate|orders) import .*)$")
 CONFIG_SNAPSHOT = "\n_CONFIG = {"   # main.py: the CONFIG block ends with this dict
 
@@ -48,6 +49,9 @@ VARIANTS = {
                      "TAG_PREFIX": '"NBEO1"'},
     "nb_kronos_only.py": {"STRATEGY_NAME": '"NB Kronos Buyer v1"', "SIGNALS": '["S4"]',
                           "EMA_EXIT_MODE": '"cross"', "TAG_PREFIX": '"NBKR1"'},
+    # VPIN: the 1-minute history refresh runs at +50 s, after the other variants' +40 s (DH-904)
+    "nb_vpin.py": {"STRATEGY_NAME": '"NB VPIN Buyer v1"', "SIGNALS": '["S5"]', "EMA_EXIT_MODE": '"off"',
+                   "TAG_PREFIX": '"NBVP1"', "RECONCILE_DELAY_SECONDS": "50"},
 }
 
 
