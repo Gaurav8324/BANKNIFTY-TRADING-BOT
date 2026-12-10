@@ -17,7 +17,7 @@ TAG_PREFIX = "NBKR1"               # correlationId prefix of every order we plac
 
 # --- strategy variant -------------------------------------------------------------
 STRATEGY_NAME = "NB Kronos Buyer v1"
-SIGNALS = ["S4"]  # entry signals that must agree on the same candle:
+SIGNALS = ["S4"]                    # entry signals that must agree on the same candle:
                                     #   S1 futures OI, S2 index vs EMA9, S3 order flow, S4 Kronos,
                                     #   S5 VPIN. With S4 alone, Kronos picks the direction by itself.
 EMA_EXIT_MODE = "cross"            # exit when index closes against EMA9: close | cross | off

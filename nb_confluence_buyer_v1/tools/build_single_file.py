@@ -59,7 +59,14 @@ def set_config(text, key, value):
     pat = re.compile(r"^%s = [^#\n]*?(\s*#.*)?$" % re.escape(key), re.M)
     if len(pat.findall(text)) != 1:
         raise SystemExit("config key %s not found exactly once" % key)
-    return pat.sub(lambda m: "%s = %s%s" % (key, value, m.group(1) or ""), text, count=1)
+
+    def line(m):
+        new = "%s = %s" % (key, value)
+        if not m.group(1):
+            return new
+        col = len(m.group(0)) - len(m.group(1).lstrip())      # keep the comment in its column
+        return new + " " * max(2, col - len(new)) + m.group(1).lstrip()
+    return pat.sub(line, text, count=1)
 
 
 def build():
