@@ -1,6 +1,7 @@
 """VPIN engine: BVC classification, volume buckets, VPIN, percentile, net flow and the S5 signal."""
 
 import math
+from dataclasses import fields
 from datetime import date, datetime
 
 import numpy as np
@@ -10,8 +11,11 @@ import pytest
 import data as D
 import main
 from fake_dhan import make_minute_history
-from vpin import (VpinResult, compute_vpin, s5_vpin, vp_bucket_sizes, vp_buy_share, vp_fill_buckets, vp_hhmm,
-                  vp_price_changes, vp_series, vpin_flow_against, vpin_replay)
+from risk import scalp_plan
+from signals import Signal
+from vpin import (ReplayData, ReplayRule, ReplayTrade, VpinResult, _vp_minute_exit, compute_vpin, replay_grid_rules,
+                  replay_rule, replay_stats, s5_vpin, s5_vwap_filter, vp_bucket_sizes, vp_buy_share, vp_days,
+                  vp_fill_buckets, vp_hhmm, vp_price_changes, vp_series, vpin_flow_against, vpin_replay, vpin_states)
 
 TODAY = date(2026, 12, 7)
 CAL = D.Calendar(main.NSE_HOLIDAYS)
@@ -182,3 +186,131 @@ def test_replay_respects_max_entries_and_entry_window():
     trades, sigs, _ = vpin_replay(df, 1, "11:00", "14:30", "15:15", **PARAMS)
     assert all(vp_hhmm(s[0]) >= "11:00" for s in sigs)
     assert all(vp_hhmm(t.entry_ts) >= "11:00" for t in trades)
+
+
+# ------------------------------------------------------- one-pass replay states
+def test_replay_states_match_compute_vpin_at_every_boundary():
+    df = frame(make_minute_history(CAL, TODAY, 9, 26000.0, 2.0, 2000.0, today_until="12:41", today_step=-1.5))
+    df["volume"] = np.random.default_rng(3).integers(500, 20000, len(df)).astype(float)
+    ud = np.unique(vp_days(df.index))
+    df = df.drop(df.index[vp_days(df.index) == ud[-4]][90:])         # a short session (90 bars)
+    df = df.drop(df.index[vp_days(df.index) == ud[-2]][100:115])     # a 15-minute feed gap
+    df.iloc[len(df) - 30, df.columns.get_loc("close")] = np.nan       # a broken bar
+    for kw in (PARAMS, dict(PARAMS, window=10, max_stale=300)):
+        rd = vpin_states(df, 4, **kw)
+        n = ready = 0
+        for d in rd.replay_days:
+            for st in rd.states[d]:
+                r = compute_vpin(df, st.ts, None, **kw)
+                n, ready = n + 1, ready + st.r.ready
+                for f in fields(VpinResult):
+                    a, b = getattr(st.r, f.name), getattr(r, f.name)
+                    assert a == b or (a != a and b != b), (vp_hhmm(st.ts), f.name, a, b)
+        assert n > 150 and 0 < ready < n
+
+
+def test_replay_states_vwap_and_atr():
+    df = day_with_phases([("10:15", -4.0), ("11:15", +4.0)])
+    rd = vpin_states(df, 1, **PARAMS)
+    st = {vp_hhmm(s.ts): s for s in rd.states[rd.replay_days[0]]}
+    s = st["09:40"]
+    assert s.px == pytest.approx(25884.0)                            # close of the 09:39 bar
+    today = df[(df.index >= upto("09:15")) & (df.index < upto("09:40"))]
+    assert s.vwap == pytest.approx(((today["high"] + today["low"] + today["close"]) / 3).mean())   # equal volumes
+    # 5-minute candles: today's moved 20 points each; the ATR mixes them with yesterday's quieter ones
+    assert 5.0 < s.atr < 20.0 and st["10:15"].atr > s.atr
+
+
+# ----------------------------------------------------------------- VWAP filter
+def test_s5_vwap_filter():
+    buy, sell = Signal(1, "toxic buying", {"cdf": 0.9}), Signal(-1, "toxic selling", {})
+    assert s5_vwap_filter(buy, 101.0, 100.0).direction == 1
+    assert s5_vwap_filter(buy, 99.0, 100.0).direction == 0 and "not above VWAP" in s5_vwap_filter(buy, 99, 100).reason
+    assert s5_vwap_filter(sell, 99.0, 100.0).direction == -1
+    assert s5_vwap_filter(sell, 101.0, 100.0).direction == 0
+    assert s5_vwap_filter(buy, 101.0, float("nan")).direction == 0
+    assert s5_vwap_filter(buy, 101.0, 100.0).values["cdf"] == 0.9    # keeps S5's values for the log
+    assert s5_vwap_filter(Signal(), 1.0, 2.0).direction == 0
+
+
+# --------------------------------------------------------------- scalp replay
+def minute_bars(*ohlc):
+    o, h, lo, c = (np.array(x, dtype=float) for x in zip(*ohlc))
+    starts = np.arange(len(o), dtype=np.int64) * 60
+    return ReplayData(starts, o, h, lo, c, vp_days(starts), [], {})
+
+
+def test_minute_exit_inside_a_bar():
+    def plan(d=1, be=0.0):
+        return scalp_plan(d, 100.0, 10.0, 0, target_atr=1.0, stop_atr=1.0, time_stop_minutes=3, breakeven_atr=be)
+
+    rd = minute_bars((100, 105, 95, 101), (101, 111, 89, 100))
+    assert _vp_minute_exit(rd, plan(), 0) is None
+    assert _vp_minute_exit(rd, plan(), 1) == (90.0, 81, "stop")        # both touched: the stop counts first
+    assert _vp_minute_exit(rd, plan(-1), 1) == (110.0, 81, "stop")
+    assert _vp_minute_exit(minute_bars((85, 86, 80, 84)), plan(), 0) == (85.0, 1, "stop")       # opened through it
+    assert _vp_minute_exit(minute_bars((112, 115, 108, 114)), plan(), 0) == (110.0, 1, "target")  # target price
+    rd = minute_bars((100, 101, 99, 100), (100, 101, 99, 100), (100, 101, 99, 100.5))
+    p = plan()
+    assert [_vp_minute_exit(rd, p, i) for i in range(3)] == [None, None, (100.5, 181, "time stop")]
+    p = plan(be=0.5)                                                    # breakeven trigger 105
+    rd = minute_bars((100, 106, 99.5, 104), (104, 104.5, 99, 99.5))
+    assert _vp_minute_exit(rd, p, 0) is None and p.be_done and p.stop == 100.0
+    assert _vp_minute_exit(rd, p, 1) == (100.0, 81, "breakeven stop")
+
+
+def test_replay_scalp_targets_stops_time_and_breakeven():
+    def run(phases, **rule):
+        rd = vpin_states(day_with_phases(phases), 1, **PARAMS)
+        return replay_rule(rd, ReplayRule("t", **rule), "09:30", "14:30", "15:15", 1, 2)
+
+    a, b = run([("10:15", -4.0), ("11:15", +4.0)], target_atr=1.0, stop_atr=1.0, time_stop=20)
+    assert (a.reason, b.reason) == ("target", "target") and a.direction == b.direction == -1
+    assert a.points == pytest.approx(a.plan.atr) and b.points == pytest.approx(b.plan.atr)
+    assert vp_hhmm(a.entry_ts) == "09:40" and vp_hhmm(a.exit_ts) == "09:42"
+    assert vp_hhmm(b.entry_ts) == "09:50"                       # exit 09:42:41 -> the 09:45 candle is the cooldown
+    a, b = run([("09:45", -4.0), ("11:00", +4.0)], target_atr=3.0, stop_atr=1.0)
+    assert a.reason == "stop" and a.points == pytest.approx(-a.plan.atr)
+    assert b.direction == 1 and b.reason == "target" and b.points == pytest.approx(3 * b.plan.atr)
+    (t,) = run([("09:40", -4.0)], target_atr=1.0, stop_atr=1.0, time_stop=20)
+    assert t.reason == "time stop" and t.exit_ts == t.entry_ts + 20 * 60 + 1 and t.points == 0
+    a, b = run([("09:42", -4.0), ("10:30", +4.0)], target_atr=3.0, stop_atr=1.0, breakeven_atr=0.5)
+    assert a.reason == "breakeven stop" and a.points == 0
+    assert b.reason == "stop" and b.points < 0                  # VPIN's flow lags the turn: still short at 09:50
+
+
+def test_replay_vwap_filter_and_entry_pause():
+    df = day_with_phases([("10:15", -4.0), ("11:15", +4.0)])
+    rd = vpin_states(df, 1, **PARAMS)
+    trades = replay_rule(rd, ReplayRule("p", pause=(("09:30", "11:00"),)), "09:30", "14:30", "15:15", 1, 2)
+    assert [vp_hhmm(t.entry_ts) for t in trades] == ["11:00"]
+    trades = replay_rule(rd, ReplayRule("v", vwap_filter=True, cdf_min=0.0, flow_min=0.0), "09:30", "14:30", "15:15",
+                         1, 9)
+    for t in trades:
+        st = next(s for s in rd.states[rd.replay_days[0]] if s.ts == t.entry_ts)
+        assert (st.px > st.vwap) if t.direction > 0 else (st.px < st.vwap)
+
+
+def test_replay_stats_and_grid():
+    def tr(day, pts):
+        ts = int(D.epoch_from_ist(datetime(2026, 12, day, 10, 0)))
+        return ReplayTrade(1, ts, 100.0, ts + 600, 100.0 + pts, "x")
+
+    days = [int(vp_days([D.epoch_from_ist(datetime(2026, 12, d, 10, 0))])[0]) for d in (1, 2, 3, 4)]
+    s = replay_stats([tr(1, 12.0), tr(2, -8.0), tr(3, 22.0), tr(4, 2.0)], 2.0, days)
+    assert s["n"] == 4 and s["win"] == 0.5                      # +10, -10, +20, 0 after costs
+    assert s["avg_win"] == 15.0 and s["avg_loss"] == -5.0 and s["rr"] == 3.0
+    assert s["exp"] == 5.0 and s["total"] == 20.0 and s["half1"] == 0.0 and s["half2"] == 20.0
+    assert s["se"] == pytest.approx(np.std([10, -10, 20, 0], ddof=1) / 2)
+    assert replay_stats([], 2.0, days)["n"] == 0
+    base = ReplayRule("your settings", vwap_filter=True, pause=(("11:30", "13:15"),), target_atr=1.5, stop_atr=1.0,
+                      time_stop=20)
+    rules = replay_grid_rules(base)
+    assert rules[0] is base and len({r.key() for r in rules}) == len(rules)
+    for r in rules[1:]:                                          # each changes one setting (S5-only drops four)
+        changed = sum(1 for a, b in zip(r.key(), base.key()) if a != b)
+        assert changed == 1 or (changed in (2, 3, 4) and r.name.startswith(("VPIN", "S5 exits")))
+    names = [r.name for r in rules]
+    assert "VWAP filter off" in names and "no entry pause" in names and "target 2.0 ATR" in names
+    assert "S5 exits only (no target/stop/time)" in names and "flow exit off" in names
+    assert any(n.startswith("scalp:") for n in (r.name for r in replay_grid_rules(ReplayRule())))

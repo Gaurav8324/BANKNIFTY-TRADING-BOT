@@ -61,6 +61,7 @@ class Position:
     last_poll_ts: float = 0.0
     triggered_ts: float = 0.0
     adopted: bool = False
+    scalp: object = None              # risk.ScalpPlan when SCALP_MODE is on (futures target / stop / time stop)
 
     @property
     def side(self):

@@ -166,3 +166,16 @@ def test_config_snapshot_lists_every_config_setting():
     keys = {t.id for n in ast.parse(src).body if isinstance(n, ast.Assign)
             for t in n.targets if isinstance(t, ast.Name) and t.id.isupper()}
     assert keys and keys == set(main._CONFIG)
+
+
+def test_candle_atr_resets_the_previous_close_at_each_session():
+    import data as D
+    from datetime import datetime
+    t = [int(D.epoch_from_ist(datetime(2026, 12, d, 15, m))) for d, m in ((4, 20), (4, 25), (7, 15), (7, 20))]
+    highs, lows, closes = [105.0, 104.0, 151.0, 152.0], [95.0, 100.0, 149.0, 148.0], [100.0, 102.0, 150.0, 149.0]
+    a = S.candle_atr(t, highs, lows, closes, period=2)
+    # true ranges: 10, 4 (|104-100| = 4 = high-low), 2 (gap from 102 to 151 ignored), 4 -> mean of the last two
+    assert np.isnan(a[0]) and a[1:].tolist() == [7.0, 3.0, 3.0]
+    a = S.candle_atr(t, [105.0, 110.0, 151.0, 152.0], [95.0, 109.0, 149.0, 148.0], closes, period=1)
+    assert a.tolist() == [10.0, 10.0, 2.0, 4.0]                      # 110 - previous close 100 = 10 > 1
+    assert S.candle_atr([], [], [], []).size == 0

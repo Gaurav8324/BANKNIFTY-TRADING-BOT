@@ -1,10 +1,12 @@
+import math
 from datetime import datetime
 
 import pytest
 
 import data as D
 from conftest import make_cfg
-from risk import ChargeModel, DayRisk, round_tick, stop_limit_price, trailing_stop
+from risk import (ChargeModel, DayRisk, pause_windows, round_tick, scalp_exit, scalp_plan, stop_limit_price,
+                  trailing_stop)
 
 
 def ts(hhmmss, day="2026-12-07"):
@@ -123,3 +125,50 @@ def test_cooldown_one_full_candle(cfg):
 def test_config_override_rejects_unknown_keys():
     with pytest.raises(KeyError):
         make_cfg(NOT_A_SETTING=1)
+
+
+# ------------------------------------------------------------------ entry pause
+def test_pause_windows_parse():
+    assert pause_windows("") == [] and pause_windows(None) == []
+    assert pause_windows("11:30-13:15") == [("11:30", "13:15")]
+    assert pause_windows(" 9:30 - 9:45, 14:00-14:10;") == [("09:30", "09:45"), ("14:00", "14:10")]
+    for bad in ("11:30", "13:15-11:30", "11:30-11:30", "25:00-26:00", "11.30-12.00", "11:3-12:00"):
+        with pytest.raises(ValueError):
+            pause_windows(bad)
+
+
+def test_entry_pause_blocks_new_entries():
+    from conftest import make_cfg
+    cfg = make_cfg(ENTRY_PAUSE="11:30-13:15")
+    r = DayRisk(cfg, ChargeModel(cfg))
+    assert r.entry_block_reason(ts("11:25:00"), "11:25", 0) == ""
+    assert r.entry_block_reason(ts("11:30:00"), "11:30", 0) == "entry pause 11:30-13:15"
+    assert r.entry_block_reason(ts("13:10:00"), "13:10", 0) == "entry pause 11:30-13:15"
+    assert r.entry_block_reason(ts("13:15:00"), "13:15", 0) == ""
+
+
+# ---------------------------------------------------------------- scalp exits
+def test_scalp_plan_levels():
+    p = scalp_plan(+1, 26000.0, 20.0, 1000.0, target_atr=1.5, stop_atr=1.0, time_stop_minutes=20)
+    assert (p.target, p.stop, p.deadline) == (26030.0, 25980.0, 2200.0) and math.isnan(p.be_trigger)
+    p = scalp_plan(-1, 26000.0, 20.0, 1000.0, target_atr=1.5, stop_atr=1.0, time_stop_minutes=0, breakeven_atr=0.5)
+    assert (p.target, p.stop, p.deadline, p.be_trigger) == (25970.0, 26020.0, 0.0, 25990.0)
+    p = scalp_plan(+1, 100.0, 10.0, 0.0, target_atr=0, stop_atr=0, time_stop_minutes=5)
+    assert math.isnan(p.target) and math.isnan(p.stop) and p.deadline == 300.0
+
+
+def test_scalp_exit_order_breakeven_and_stale_price():
+    p = scalp_plan(+1, 100.0, 10.0, 0.0, target_atr=1.5, stop_atr=1.0, time_stop_minutes=20, breakeven_atr=1.0)
+    assert scalp_exit(p, 100.0, 60.0)[0] == ""
+    assert scalp_exit(p, 90.0, 60.0) == ("stop", 90.0)
+    assert scalp_exit(p, 115.0, 60.0) == ("target", 115.0)
+    assert scalp_exit(p, 105.0, 1200.0)[0] == "time"                 # 20 minutes after entry
+    assert scalp_exit(p, float("nan"), 1200.0)[0] == "time"          # needs no price
+    assert scalp_exit(p, float("nan"), 60.0)[0] == ""                # stale price: nothing else is decided
+    assert scalp_exit(p, 110.0, 60.0)[0] == "" and p.be_done and p.stop == 100.0   # +1 ATR: stop -> entry
+    assert scalp_exit(p, 100.5, 70.0)[0] == "" and scalp_exit(p, 100.0, 80.0) == ("stop", 100.0)
+    s = scalp_plan(-1, 100.0, 10.0, 0.0, target_atr=1.0, stop_atr=0.5, time_stop_minutes=0, breakeven_atr=2.0)
+    assert scalp_exit(s, 105.0, 1e9) == ("stop", 105.0) and scalp_exit(s, 90.0, 1e9) == ("target", 90.0)
+    s = scalp_plan(-1, 100.0, 10.0, 0.0, target_atr=0, stop_atr=0.5, time_stop_minutes=0, breakeven_atr=0.2)
+    scalp_exit(s, 97.0, 1.0)
+    assert s.be_done and s.stop == 100.0                             # tighter: from 105 to the entry

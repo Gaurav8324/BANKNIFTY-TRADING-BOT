@@ -2,12 +2,14 @@
 tools/build_single_file.py - merge the ten strategy modules into ONE main.py.
 
 For Dhan Cloud setups where only a single script is kept (uploads of extra
-files go missing). Builds four variants of the same tested code into single_file/:
+files go missing). Builds five variants of the same tested code into single_file/:
 
     nb_full_confluence.py   S1 OI + S2 EMA9 + S3 order flow + S4 Kronos (the original)
     nb_ema_oi.py            S1 OI + S2 EMA9 only (no order flow, no Kronos)
     nb_kronos_only.py       S4 Kronos only (Kronos picks CE or PE), EMA9 exit on a fresh cross
     nb_vpin.py              S5 VPIN only (toxic order flow picks CE or PE), exit when the flow flips
+    nb_vpin_scalp.py        S5 VPIN with the trend (VWAP filter, lunch pause), futures target / stop /
+                            time stop in ATR (SCALP_MODE)
 
 Upload just ONE of them as the strategy's only file.
 
@@ -36,8 +38,13 @@ BLOCKED = [re.compile(p) for p in (r"\bglobals\s*\(", r"\bgetattr\s*\(", r"\bset
 
 def strip_intra(src):
     out = []
+    in_block = False
     for line in src.splitlines():
+        if in_block:                     # continuation of a parenthesised "from x import (...)"
+            in_block = ")" not in line
+            continue
         if INTRA.match(line):            # top-level imports between our own modules only
+            in_block = "(" in line and ")" not in line
             continue
         out.append(line)
     return "\n".join(out).rstrip() + "\n"
@@ -52,6 +59,10 @@ VARIANTS = {
     # VPIN: the 1-minute history refresh runs at +50 s, after the other variants' +40 s (DH-904)
     "nb_vpin.py": {"STRATEGY_NAME": '"NB VPIN Buyer v1"', "SIGNALS": '["S5"]', "EMA_EXIT_MODE": '"off"',
                    "TAG_PREFIX": '"NBVP1"', "RECONCILE_DELAY_SECONDS": "50"},
+    # VPIN scalper: S5 only with the session's trend, no entries in the lunch lull, scalp exits (+55 s refresh)
+    "nb_vpin_scalp.py": {"STRATEGY_NAME": '"NB VPIN Scalper v1"', "SIGNALS": '["S5"]', "EMA_EXIT_MODE": '"off"',
+                         "TAG_PREFIX": '"NBVS1"', "RECONCILE_DELAY_SECONDS": "55", "SCALP_MODE": "True",
+                         "VPIN_VWAP_FILTER": "True", "ENTRY_PAUSE": '"11:30-13:15"', "MAX_ENTRIES_PER_DAY": "3"},
 }
 
 

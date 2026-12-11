@@ -1,5 +1,6 @@
 """
-signals.py - S1 (OI), S2 (price/EMA9), S3 (order flow) and the EMA9 exit rule.
+signals.py - S1 (OI), S2 (price/EMA9), S3 (order flow), the EMA9 exit rule and the ATR
+behind the scalp exits.
 
 Pure functions over closed-candle arrays (oldest first, last element = the
 candle that just closed). Each returns a Signal: direction +1 bullish, -1
@@ -10,6 +11,7 @@ import math
 from dataclasses import dataclass, field
 
 import numpy as np
+import pandas as pd
 
 
 @dataclass
@@ -145,6 +147,30 @@ def ema_exit(close, direction, period=9, mode="close"):
     if direction > 0:
         return bool(c[-1] < e[-1]), float(e[-1])
     return bool(c[-1] > e[-1]), float(e[-1])
+
+
+def candle_atr(starts, highs, lows, closes, period=14):
+    """ATR after each candle: the mean true range of the last `period` candles (NaN before that).
+
+    True range = max(high - low, |high - previous close|, |low - previous close|), except that a
+    session's first candle counts only its own high - low (the overnight gap is not intraday range).
+    `starts` are candle start times (UTC epoch seconds); sessions are IST days."""
+    h = np.asarray(highs, dtype=float)
+    lo = np.asarray(lows, dtype=float)
+    c = np.asarray(closes, dtype=float)
+    n = len(c)
+    if n == 0:
+        return np.full(0, np.nan)
+    day = (np.asarray(starts, dtype=np.int64) + 19800) // 86400
+    pc = np.full(n, np.nan)
+    pc[1:] = c[:-1]
+    pc[1:][day[1:] != day[:-1]] = np.nan
+    tr = h - lo
+    with np.errstate(invalid="ignore"):
+        gap = np.maximum(np.abs(h - pc), np.abs(lo - pc))
+        tr = np.where(np.isfinite(pc) & (gap > tr), gap, tr)
+    p = max(1, int(period))
+    return pd.Series(tr).rolling(p, min_periods=p).mean().to_numpy(dtype=float)
 
 
 # --------------------------------------------------------------------------- #

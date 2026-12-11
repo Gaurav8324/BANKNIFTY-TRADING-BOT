@@ -4,6 +4,7 @@ An intraday options-buying strategy for **Dhan Cloud**, built on Python 3.11, th
 
 - **When it trades:** NIFTY 50 or BANKNIFTY, when four independent signals agree on the same closed 5-minute candle.
   - A fifth signal, **S5 VPIN** (one-sided "toxic" futures order flow), can be used too. `single_file/nb_vpin.py` trades it on its own; see [S5: VPIN](#s5-vpin-flow-toxicity-the-nb_vpinpy-variant).
+  - `single_file/nb_vpin_scalp.py` trades S5 as a short scalp: only with the trend, with a futures target, stop and time limit sized by ATR. See [Scalp mode](#scalp-mode-the-nb_vpin_scalppy-variant), which also explains how win rate, reward : risk and costs fit together.
 - **What it buys:** 1 lot of the at-the-money CE (bullish) or PE (bearish). It never sells options short.
 - **How it protects the trade:**
   - A stop-loss order goes to the exchange right after the fill.
@@ -137,7 +138,7 @@ I checked Dhan's public documentation where I could. Where it is silent, the cod
 | **Rate limits** | Requests are paced below Dhan's published limits and retried with exponential backoff on rate-limit (`DH-904`, 805) and network errors. The WebSockets reconnect on their own. <ul><li>Orders: 8 per s (limit 10)</li><li>Data: 4 per s (limit 5)</li><li>Quotes: at most 1 per s</li><li>Option chain: 1 per 3.1 s</li></ul> |
 | **Global Variables are fixed for a run** | Values are substituted when the run starts, so `TRADING_ENABLED` cannot change mid-run. [Section 4](#4-global-variables-and-the-kill-switch) gives two kill switches that do work live. |
 | **Variables that do not exist** | Dhan may leave the literal `{{NAME}}` text in the code, or substitute an empty string. Both are treated as "unset". |
-| **File layout and entry point** | Dhan Cloud supports multi-file strategies. The code assumes all nine `.py` files sit next to `main.py`, and that Dhan runs `main.py` as a script. |
+| **File layout and entry point** | Dhan Cloud supports multi-file strategies. The code assumes all ten `.py` files sit in the same folder, and that Dhan runs `main.py` as a script. If Dhan keeps only one file, use a single-file build ([section 3](#3-set-it-up-on-dhan-cloud)). |
 | **Kronos weights** | Dhan Cloud has no file access. So the pinned weights (about 115 MB) are downloaded from Hugging Face into memory at each start and checked against SHA-256. |
 | **Kronos without torch** | Dhan installs packages from plain PyPI, where torch for Linux pulls in several GB of CUDA libraries. So on Dhan Cloud, Kronos runs through `kronos_numpy.py`, a NumPy re-implementation. The tests check that it produces exactly the same tokens as the official PyTorch model. |
 | **Holidays** | NSE's 2026 trading holidays are listed in CONFIG; add 2027's when NSE publishes them. Separately, if no futures ticks and no new candles arrive by 09:25, the day is treated as closed. |
@@ -152,24 +153,25 @@ nb_confluence_buyer_v1/
 ├── main.py              entry point: CONFIG block, start-up, main loop, entries, position management, EOD
 ├── data.py              instrument master, NSE calendar, history fetch/parse, candle stores, expiry and ATM pick
 ├── feed.py              market-feed and 20-level-depth WebSockets (binary parser, auto-reconnect), order flow
-├── signals.py           S1 OI, S2 price vs EMA9, S3 order flow, EMA9 exit rule
-├── vpin.py              S5 VPIN on 1-minute futures bars (BVC, volume buckets, percentile, net flow), replay
+├── signals.py           S1 OI, S2 price vs EMA9, S3 order flow, EMA9 exit rule, ATR for the scalp exits
+├── vpin.py              S5 VPIN on 1-minute futures bars (BVC, volume buckets, percentile, net flow), VWAP filter,
+│                        replay and its GRID table of variations
 ├── kronos_gate.py       S4: loads Kronos once, runs 10 paths, PASS/FAIL, 60 s timeout, error handling
 ├── kronos_numpy.py      NumPy inference for Kronos-small + Kronos-Tokenizer-base (used on Dhan Cloud)
 ├── orders.py            LIMIT entry, exchange stop, trailing modifies, exits, DRY_RUN simulation
-├── risk.py              loss cap, entry limits, cooldown, trailing rule, charge model
+├── risk.py              loss cap, entry limits and pause, cooldown, trailing rule, scalp exit levels, charge model
 ├── broker.py            dhanhq wrapper: rate limits, retries, error classification, order/quote helpers
 ├── dhan_cloud_dependencies.txt   the lines for Dhan Cloud's Dependencies tab
 ├── requirements.txt     pinned packages for running on your own machine (CPU-only torch)
 ├── requirements-dev.txt requirements.txt + pytest
 ├── model/               vendored official Kronos PyTorch code (MIT licence), used locally when torch is installed
-├── single_file/         the strategy merged into one file, in four variants (section 3)
+├── single_file/         the strategy merged into one file, in five variants (section 3)
 ├── tools/
 │   ├── build_single_file.py  rebuilds single_file/ from the modules
 │   ├── download_weights.py   downloads the pinned weights into ./weights
 │   ├── run_local.py          runs the strategy on your own machine
 │   └── weights_local.py      local-only reader: ./weights first, Hugging Face second
-├── tests/               pytest suite with an offline fake of the Dhan API (114 tests)
+├── tests/               pytest suite with an offline fake of the Dhan API (137 tests)
 └── README.md
 ```
 
@@ -185,8 +187,8 @@ nb_confluence_buyer_v1/
 ## 3. Set it up on Dhan Cloud
 
 1. **Create the strategy.** Dhan Cloud → new strategy → **Blank**. Name it, for example `NB Confluence Buyer v1`.
-2. **Upload the code.** In the **Explorer**, upload these nine files:
-   - `main.py`, `data.py`, `feed.py`, `signals.py`, `kronos_gate.py`, `kronos_numpy.py`, `orders.py`, `risk.py`, `broker.py`
+2. **Upload the code.** In the **Explorer**, upload these ten files:
+   - `main.py`, `data.py`, `feed.py`, `signals.py`, `vpin.py`, `kronos_gate.py`, `kronos_numpy.py`, `orders.py`, `risk.py`, `broker.py`
    - Let `main.py` replace the default one.
    - **Upload the files; don't paste them.** Pasting long files into the browser editor can break Python's indentation.
 3. **Dependencies tab.** Paste the six lines of `dhan_cloud_dependencies.txt`:
@@ -227,18 +229,19 @@ nb_confluence_buyer_v1/
    - every order request and response
    - an EOD SUMMARY at 15:20
 **If Dhan Cloud keeps only one file** (uploaded files disappear, or the run log says `No code found in script data`), use the single-file build instead:
-- There are four single-file strategies in `single_file/`. Each one has all ten modules merged, with the CONFIG block and variable placeholders still at the top. They differ only in a few CONFIG lines:
+- There are five single-file strategies in `single_file/`. Each one has all ten modules merged, with the CONFIG block and variable placeholders still at the top. They differ only in a few CONFIG lines:
 
-  | File | Entry needs | EMA9 exit | Tag prefix |
+  | File | Entry needs | Exits besides the stop, trail and square-off | Tag prefix |
   |---|---|---|---|
-  | `nb_full_confluence.py` | S1 OI + S2 EMA9 + S3 order flow + S4 Kronos | close against EMA9 | `NBCB1` |
-  | `nb_ema_oi.py` | S1 OI + S2 EMA9 (Kronos is not loaded, so it starts faster) | close against EMA9 | `NBEO1` |
-  | `nb_kronos_only.py` | S4 Kronos alone; Kronos picks CE (≥7/10 up) or PE (≥7/10 down) | only on a fresh cross of EMA9 | `NBKR1` |
-  | `nb_vpin.py` | S5 VPIN alone; toxic buying → CE, toxic selling → PE | off; exits when the order flow flips instead | `NBVP1` |
+  | `nb_full_confluence.py` | S1 OI + S2 EMA9 + S3 order flow + S4 Kronos | index closes against EMA9 | `NBCB1` |
+  | `nb_ema_oi.py` | S1 OI + S2 EMA9 (Kronos is not loaded, so it starts faster) | index closes against EMA9 | `NBEO1` |
+  | `nb_kronos_only.py` | S4 Kronos alone; Kronos picks CE (≥7/10 up) or PE (≥7/10 down) | only a fresh cross of EMA9 | `NBKR1` |
+  | `nb_vpin.py` | S5 VPIN alone; toxic buying → CE, toxic selling → PE | the order flow flips (no EMA9 exit) | `NBVP1` |
+  | `nb_vpin_scalp.py` | S5 VPIN, only with the trend (CE above the futures VWAP, PE below); no new entries 11:30–13:15; up to 3 entries a day | futures target 1.5 ATR, futures stop 1 ATR, 20-minute time stop, or the flow flips ([scalp mode](#scalp-mode-the-nb_vpin_scalppy-variant)) | `NBVS1` |
 
-  All four keep the same order handling and risk rules: LIMIT entry, exchange stop, breakeven, trail, 15:15 square-off and the ₹2,000 daily cap. `nb_vpin.py` also refreshes its candles 50 s after each close instead of 40 s, so it does not hit the history API in the same second as another variant (DH-904).
+  All five keep the same order handling and risk rules: LIMIT entry, exchange stop, breakeven, trail, 15:15 square-off and the ₹2,000 daily cap. The two VPIN files refresh their candles 50 s (`nb_vpin.py`) and 55 s (`nb_vpin_scalp.py`) after each close instead of 40 s, so variants running side by side do not hit the history API in the same second (DH-904).
 - Upload **only one** of these files as the strategy's only file, and delete every other file in the strategy. To run two variants at once, create a separate Dhan strategy for each. Each variant has its own tag prefix, so restart rebuilds never adopt another variant's orders. The daily loss cap is counted per strategy.
-- To rebuild the files after editing the modules, run `python tools/build_single_file.py`. The full variant passes the whole test suite; the other three pass every test that does not depend on the full variant's defaults.
+- To rebuild the files after editing the modules, run `python tools/build_single_file.py`. The full variant passes the whole test suite; the other four pass every test that does not depend on the full variant's defaults.
 
 8. **Go live.** After a clean paper session, set `DRY_RUN` to `false` (or delete the variable) and restart.
 
@@ -393,18 +396,167 @@ How S5 is worked out at every 5-minute candle close:
 - **On pure noise** (random, balanced flow in a simulation), S5 still fires on about 4% of candles. A percentile always has a top 20%, and the net-flow test removes most but not all of it.
 
 **Replay it on Dhan's own history before paper trading** (`VPIN_REPLAY_DAYS`):
-1. Set `VPIN_REPLAY_DAYS = 10` in the CONFIG block and run the strategy once, at any time, even after market hours.
-2. Instead of trading, it fetches the 1-minute futures history and walks every 5-minute candle of the last 10 sessions with the live rules: entry window, 2 entries a day, cooldown, flow exit, square-off. It never looks at a bar before that bar has closed.
-3. It logs each trade in futures points, a summary, a rough option P&L (0.5 delta × lot, less estimated charges) and how far the futures moved 15, 30 and 60 minutes after each signal. Then it stops, usually within a minute or two. It places no orders and opens no feed.
+1. Set `VPIN_REPLAY_DAYS = 10` in the CONFIG block (up to 45; use 30–45 for the scalp file, which trades more often) and run the strategy once, at any time, even after market hours.
+2. Instead of trading, it fetches the 1-minute futures history and walks every 5-minute candle of those sessions with the live rules:
+   - entry window and entry pause, entries a day, cooldown
+   - the VWAP filter, if on
+   - the flow exit and the 15:15 square-off
+   - the scalp target, stop and time stop, if on, checked inside each 1-minute bar
+
+   It never looks at a bar before that bar has closed.
+3. It logs:
+   - each trade in futures points, and a summary
+   - a rough option P&L (0.5 delta × lot, less estimated charges)
+   - how far the futures moved 15, 30 and 60 minutes after each signal
+   - a GRID table that replays the same sessions with one setting changed at a time ([how to read it](#reading-the-grid-table))
+
+   Then it stops, usually within a minute. It places no orders and opens no feed.
 4. Set it back to `0` to trade.
 
-The option's own stop, breakeven and trail are not simulated, so treat the replay as a check of the signal, not of the full P&L.
+The option's own stop, breakeven and trail are not simulated, and neither is option decay. Treat the replay as a check of the signal and the futures exits, not of the full P&L.
+
+#### Reading the GRID table
+
+The first row is your settings. Every other row changes one thing:
+- stricter S5 thresholds (percentile 90, flow 0.25)
+- the VWAP filter, the entry pause and the flow exit, each switched the other way
+- with scalp exits on:
+  - targets of 1 and 2 ATR, stops of 0.75 and 1.5 ATR
+  - no time stop, or 10 or 30 minutes
+  - breakeven at 1 ATR
+  - S5's own exits only
+- with scalp exits off: three scalp settings to compare with
+
+| Column | Meaning |
+|---|---|
+| trades, win% | Trades, and the share that made money after costs |
+| avg win, avg loss, RR | Average winning and losing trade in futures points after costs. RR = avg win ÷ avg loss |
+| net/trade (SE) | Average trade after costs, and its standard error |
+| net pts | Total after costs |
+| 1st half, 2nd half | The same total, split into the older and the newer half of the sessions |
+
+**Costs.** Every number is net of an estimated cost per trade, shown in the GRID header line:
+- round-trip charges on a ₹100 premium ÷ (0.5 delta × lot)
+- plus slippage of 0.004% of the futures price, about 1 NIFTY point
+
+Option decay is not included.
+
+**How to read it:**
+- Judge a row by net/trade, not by win%. A row that wins more often but pays less per win is not better.
+- A difference smaller than about 2 SE is luck. With 14 rows, one of them usually looks better by chance.
+- A real improvement shows in both halves. Don't trust a row that made all its money in one half.
+- Prefer changes that have a reason behind them, and confirm one on later sessions before you trade it.
+
+This is the strategy's own replay on a **random walk with no edge** (made-up data), so every difference in it is luck:
+
+```
+GRID BANKNIFTY: 30 sessions; net of 6.0 futures pts a trade (charges Rs 54 / (0.5 delta x 30 qty) = 3.6, + 2.4 slippage); each row changes one setting from yours
+GRID BANKNIFTY | rule                                   | trades | win% | avg win | avg loss |  RR  | net/trade (SE) | net pts | 1st half | 2nd half
+GRID BANKNIFTY | your settings                          |     32 |   50 |   +35.5 |    -36.9 | 0.96 |     -0.7 (7.0) |   -22.6 |    +18.9 |    -41.5
+GRID BANKNIFTY | VPIN pct>=90 flow>=0.25                |      7 |   43 |   +38.3 |    -33.3 | 1.15 |    -2.6 (15.6) |   -18.1 |     +7.7 |    -25.8
+GRID BANKNIFTY | VWAP filter off                        |     34 |   47 |   +35.5 |    -35.6 | 1.00 |     -2.2 (6.7) |   -73.1 |    -70.7 |     -2.4
+GRID BANKNIFTY | no entry pause                         |     33 |   52 |   +35.8 |    -36.9 | 0.97 |     +0.6 (6.9) |   +18.3 |    +59.9 |    -41.5
+GRID BANKNIFTY | target 1.0 ATR                         |     32 |   56 |   +27.2 |    -37.3 | 0.73 |     -1.0 (6.0) |   -33.1 |    -63.0 |    +29.9
+GRID BANKNIFTY | target 2.0 ATR                         |     31 |   45 |   +33.5 |    -37.2 | 0.90 |     -5.3 (7.3) |  -163.0 |   -110.7 |    -52.3
+GRID BANKNIFTY | stop 0.75 ATR                          |     32 |   41 |   +38.6 |    -28.8 | 1.34 |     -1.4 (6.3) |   -46.2 |    +47.4 |    -93.5
+GRID BANKNIFTY | stop 1.5 ATR                           |     31 |   55 |   +31.5 |    -42.5 | 0.74 |     -1.9 (7.7) |   -59.3 |    +79.5 |   -138.7
+GRID BANKNIFTY | no time stop                           |     30 |   50 |   +48.0 |    -42.4 | 1.13 |     +2.8 (8.4) |   +83.0 |   +138.2 |    -55.2
+GRID BANKNIFTY | time stop 10 min                       |     32 |   53 |   +23.9 |    -27.9 | 0.86 |     -0.4 (5.5) |   -12.2 |    -43.5 |    +31.2
+GRID BANKNIFTY | time stop 30 min                       |     30 |   57 |   +38.9 |    -42.6 | 0.91 |     +3.6 (7.8) |  +108.1 |   +109.1 |     -1.0
+GRID BANKNIFTY | breakeven at 1.0 ATR                   |     32 |   44 |   +38.7 |    -32.5 | 1.19 |     -1.4 (7.0) |   -43.4 |     +4.9 |    -48.3
+GRID BANKNIFTY | S5 exits only (no target/stop/time)    |     20 |   55 |  +168.9 |    -99.4 | 1.70 |   +48.2 (41.3) |  +963.2 |   +957.5 |     +5.8
+GRID BANKNIFTY | flow exit off                          |     32 |   50 |   +35.5 |    -36.9 | 0.96 |     -0.7 (7.0) |   -22.6 |    +18.9 |    -41.5
+GRID BANKNIFTY: your settings = -22.6 pts = about Rs -339 over 30 sessions after costs (0.5 delta x 30 qty), before option decay. A row is only better if it wins in both halves and by more than a few SE.
+```
+
+The "S5 exits only" row made +963 points, about ₹14,000, on data with no edge:
+- Its SE is 41 points a trade, so it is only 1.2 SE from zero.
+- 957 of the 963 points came in the first half.
+
+That is what luck looks like in this table. "time stop 30 min" (+108, all in the first half) is the same.
+
+### Scalp mode (the `nb_vpin_scalp.py` variant)
+
+Scalp mode keeps S5's entry and adds three exits, measured on the **futures price** in units of ATR (the average 5-minute range of the future):
+- take the profit at a target
+- cut the loss at a stop
+- leave after a fixed time, whatever the price
+
+The option's exchange stop (25% of premium), breakeven and trail keep running underneath as the backstop.
+
+#### Win rate, reward : risk and costs
+
+- A tighter target wins more often but pays less per win; a wider one pays more but wins less.
+- In a market with no edge the two cancel exactly. Whatever the target and stop, the average trade is zero before costs, and costs make it negative.
+- So exits alone can't make a strategy profitable. They decide how the entry's edge, if it has one, is paid out, and what win rate you need to break even:
+
+| Target : stop (ATR) | Reward : risk | Win rate with no edge | Win rate needed after costs* |
+|---|---|---|---|
+| 0.75 : 1 | 0.75 : 1 | 57% | 66–68% |
+| 1 : 1 | 1 : 1 | 50% | 57–60% |
+| **1.5 : 1 (the default)** | **1.5 : 1** | **40%** | **46–48%** |
+| 2 : 1 | 2 : 1 | 33% | 38–40% |
+
+\* With costs of about 3 NIFTY futures points a trade (₹63 of charges ÷ (0.5 delta × 65) ≈ 1.9 points, plus about 1 point of spread and delay) and a 5-minute ATR of 16–20 points. Each replayed trade logs the ATR at entry, so you can check this on real data.
+- Break-even win rate = (stop + cost) ÷ (target + stop).
+- Without costs, the win rate on a market with no edge is stop ÷ (target + stop).
+
+So a 65% win rate at 0.75 : 1 sounds good and still loses money, while 50% at 1.5 : 1 sounds poor and makes money (before option decay, below). A high win rate is worth having only above the line for its reward : risk.
+
+#### Checked on random data
+
+Six random walks of 45 sessions each (no edge by construction), replayed with S5 entries and these exits, before costs:
+
+| Exits | Trades | Win rate (no-edge theory) | Reward : risk | Average trade ± SE |
+|---|---|---|---|---|
+| target 1, stop 1 ATR, 20-minute time stop | 309 | 50.2% (50%) | 1.01 | +0.1 ± 0.8 pts |
+| target 1.5, stop 1 ATR, no time stop | 289 | 41.5% (40%) | 1.50 | +0.5 ± 1.0 pts |
+| target 1.5, stop 1 ATR, 20-minute time stop | 293 | 45.1% | 1.23 | +0.1 ± 0.9 pts |
+| target 2, stop 1 ATR, no time stop | 275 | 33.5% (33.3%) | 1.95 | −0.2 ± 1.2 pts |
+| target 0.75, stop 1 ATR, no time stop | 315 | 56.8% (57.1%) | 0.76 | +0.0 ± 0.7 pts |
+| S5's own exits only (flow flip, square-off) | 185 | 46.5% | 1.57 | +8.0 ± 4.7 pts |
+
+- The win rates match the theory, and every average is within 2 SE of zero. So the replay adds no bias, and no exit creates an edge.
+- A time stop lifts the win rate (45% instead of 40%) by closing trades before they reach the stop. It lowers reward : risk to match (1.23 instead of 1.5).
+- The last row shows +8 points a trade on data with no edge. That is the size of luck to expect from a couple of hundred trades with wide exits.
+
+#### What the scalp file changes, and why
+
+| Setting | `nb_vpin_scalp.py` | Why |
+|---|---|---|
+| `SCALP_MODE` | `True` | Target 1.5 ATR, stop 1 ATR (1.5 : 1), 20-minute time stop, all on the futures price. Needs a win rate of about 47% after costs instead of about 58% at 1 : 1 |
+| `VPIN_VWAP_FILTER` | `True` | Toxic selling while the future trades above VWAP is often a pullback in an uptrend, the kind of move that turns and hits a tight stop. With the filter, a CE needs the futures close above VWAP and a PE below it |
+| `ENTRY_PAUSE` | `"11:30-13:15"` | Midday volume is thin, ranges are small, and costs are a bigger share of the target. An open position is still managed |
+| `MAX_ENTRIES_PER_DAY` | `3` | Scalps are short, so the day has room for a third |
+
+#### How the exits work in the live strategy
+
+1. **At the fill:** it takes a futures quote no more than 5 s old and the ATR(14) of the 5-minute futures candles. It logs a `SCALP PLAN` line with the target, stop and time stop.
+2. **Every loop (4 times a second):** it compares the latest futures price from the live feed with the levels, in this order: stop, target, time stop.
+   - The target and stop need a futures price no more than 5 s old.
+   - The time stop does not.
+3. **Breakeven (optional):** with `SCALP_BREAKEVEN_ATR` above 0, the futures stop moves to the entry once the trade is that far in profit.
+4. **Exit:** the option's exchange stop is converted into a marketable LIMIT order, as for the EMA exit.
+5. **Missing data:**
+   - If no fresh futures price is available at the fill, the levels are set as soon as one arrives.
+   - After a restart, an adopted position gets levels from the futures price at that moment.
+   - No entry is taken while the ATR is unknown (fewer than 14 futures candles).
+
+**Why the futures price and not the option premium?**
+- The futures ATR measures how far the index really moves in 5 minutes.
+- The levels mean the same for a CE and a PE.
+- The replay can test them on Dhan's 1-minute futures history.
+- The option premium also moves with implied volatility and time decay.
+
+**Option decay is not in the replay's costs.**
+- An at-the-money weekly option loses roughly 0.5–2 premium points to time decay in 20 minutes, the most in the last days before expiry. At 0.5 delta that is 1–4 futures points.
+- Add it to the 3 points of costs when you judge a result. With 2 points of decay (5 in all), the break-even win rate at 1.5 : 1 rises from 46–48% to about 50–53%.
 
 ### Choosing between NIFTY and BANKNIFTY, and entry limits
 
 - If both indices pass, the one with the higher Kronos agreement wins (without Kronos and with S5, the higher VPIN percentile). A tie goes to NIFTY.
-- Entries are allowed only on candles closing between 09:30 and 14:30 IST.
-- At most 1 open position and 2 entries per day.
+- Entries are allowed only on candles closing between 09:30 and 14:30 IST, and not inside an `ENTRY_PAUSE` window (`nb_vpin_scalp.py`: 11:30–13:15).
+- At most 1 open position and 2 entries per day (3 in `nb_vpin_scalp.py`).
 - After any exit, the strategy waits one full candle before a new entry.
 - No entry while the daily loss cap has been hit, a kill switch is off, or Kronos is unavailable.
 
@@ -445,11 +597,13 @@ The option's own stop, breakeven and trail are not simulated, so treat the repla
 | Exit | Trigger | How it exits |
 |---|---|---|
 | **EMA exit** | Index close crosses back over EMA9 against the position (below EMA9 for a CE, above for a PE) | Converts the stop into a marketable LIMIT order, chasing the bid if needed |
+| **Flow exit** (S5) | The net flow turns 0.15 or more against the position | Same as above |
+| **Scalp exits** (`SCALP_MODE`) | The futures reach the target or the stop, or the time stop runs out ([scalp mode](#scalp-mode-the-nb_vpin_scalppy-variant)) | Same as above |
 | **Square-off** | 15:15 IST | Same as above |
 | **Daily loss cap** | Realised P&L + open MTM − estimated charges reaches −₹2,000 | Exits, and stops new entries for the day |
 | **Kill switch** | Any kill switch is off | Exits; no new entries |
 
-There is no fixed profit target. A SELL is only sent after a positions check shows a long quantity, so the strategy can never go short.
+Without scalp mode there is no fixed profit target. A SELL is only sent after a positions check shows a long quantity, so the strategy can never go short.
 
 ---
 
@@ -467,6 +621,7 @@ All settings are flat assignments in the CONFIG block at the top of `main.py`, s
 | | `TIE_BREAK_ORDER` | NIFTY first | Winner when Kronos agreement is equal |
 | | `LOTS` | `1` | Lots per trade |
 | Timing (IST) | `ENTRY_START` / `ENTRY_END` | `09:30` / `14:30` | Entry window (candle close times) |
+| | `ENTRY_PAUSE` | `""` | No new entries inside these windows, e.g. `"11:30-13:15"` or `"11:30-13:15, 14:00-14:15"` (start included, end not). An open position is still managed |
 | | `SQUARE_OFF_TIME` | `15:15` | Forced exit |
 | | `EVAL_DELAY_SECONDS` | `1.5` | Delay after the candle boundary before evaluating |
 | | `NSE_HOLIDAYS` | 2026 list | Days with no trading |
@@ -488,7 +643,13 @@ All settings are flat assignments in the CONFIG block at the top of `main.py`, s
 | | `VPIN_CDF_MIN` / `VPIN_CDF_BUCKETS` / `VPIN_MIN_HISTORY_BUCKETS` | `0.80` / `500` / `100` | Percentile needed, buckets it is measured against, minimum history |
 | | `VPIN_FLOW_BUCKETS` / `VPIN_FLOW_MIN` | `5` / `0.15` | Net flow window and the minimum for a signal (and for the flow exit) |
 | | `VPIN_EXIT_ON_FLOW_FLIP` | `True` | Exit when the net flow turns against the position |
-| | `VPIN_REPLAY_DAYS` | `0` | Above 0: replay S5 over that many past sessions instead of trading, then stop |
+| | `VPIN_VWAP_FILTER` | `False` | `True`: S5 counts only with the trend: CE when the futures close is above VWAP, PE when below |
+| | `VPIN_REPLAY_DAYS` | `0` | Above 0: instead of trading, replay S5 with these settings over that many past sessions (up to 45), log the trades and the GRID table, then stop |
+| Scalp | `SCALP_MODE` | `False` | `True`: also exit at a futures target, a futures stop or a time limit ([scalp mode](#scalp-mode-the-nb_vpin_scalppy-variant)). `nb_vpin_scalp.py` sets it |
+| | `SCALP_ATR_PERIOD` | `14` | ATR length, in 5-minute futures candles |
+| | `SCALP_TARGET_ATR` / `SCALP_STOP_ATR` | `1.5` / `1.0` | Target and stop distance from the futures entry price, in ATR |
+| | `SCALP_TIME_STOP_MINUTES` | `20` | Exit after this many minutes whatever the price; `0` = off |
+| | `SCALP_BREAKEVEN_ATR` | `0.0` | Above 0: move the futures stop to the entry after this much profit, in ATR |
 | Risk | `MAX_OPEN_POSITIONS` / `MAX_ENTRIES_PER_DAY` | `1` / `2` | |
 | | `COOLDOWN_CANDLES_AFTER_EXIT` | `1` | Full candles to wait after an exit |
 | | `DAILY_LOSS_CAP` | `2000.0` | ₹; realised + open MTM + charges |
@@ -553,14 +714,47 @@ CANDLE 10:05 BANKNIFTY | ... | VPIN=0.142 pct=3 flow=0.01 S5=+0(VPIN pct 3 < 80:
 TRADE CLOSED #1 NIFTY NIFTY-Dec2026-26000-PE qty=65 entry=100.00 exit=96.95 gross=-198.25 charges=62.23 net=-260.48 | day net=-260.48 | flow exit: NIFTY net flow +0.54 over the last 5 VPIN buckets
 ```
 
-A replay (`VPIN_REPLAY_DAYS`) logs lines like these (from the offline test's made-up data, not a real result):
+With scalp mode (`nb_vpin_scalp.py`), the start-up lines show the rules, and each trade gets a `SCALP PLAN` line. These come from the offline tests' made-up data:
 
 ```
-REPLAY NIFTY NIFTY-Dec2026-FUT: 5325 one-minute bars, sessions 2026-12-03 .. 2026-12-07 (3), computed in 0.7s
-REPLAY NIFTY 2026-12-07 PE in 09:40 @ 25900.00 -> out 10:30 @ 25700.00 (end of data) | +200.0 pts | at entry VPIN pct 100 flow -0.96
-REPLAY NIFTY result: 1 trade, 1 won (100%), net +200.0 futures pts (avg +200.0, best +200.0, worst +200.0)
-REPLAY NIFTY rough option P&L: +200.0 pts x 0.5 delta x 65 qty = Rs +6500 before option decay, less est. charges Rs 63 (Rs 63 a trade) = Rs +6437
+Limits: loss cap Rs 2000, max 3 entries/day, 1 open, entries 09:30-14:30 (paused 11:30-13:15), square-off 15:15
+VPIN: 50 buckets/day, window 25 buckets; trade when VPIN pct >= 80 and net flow of the last 5 buckets >= 0.15 either way, CE only above the futures VWAP and PE only below; flow exit on
+Scalp exits: futures target 1.5 ATR, stop 1 ATR (reward : risk 1.5 : 1), time stop 20 min, breakeven off | ATR(14) of 5-minute futures candles; the option's exchange stop (25% of premium) stays as the backstop
+...
+POSITION OPEN #1 NIFTY NIFTY-Dec2026-26000-PE qty=65 entry=100.00 SL=75.00 (limit 71.25) SL 75.00 (25%, dist 25.00 = 25.0%)
+SCALP PLAN #1 NIFTY PE: futures 26086.85, ATR(14) 6.14 -> target 26077.64, stop 26092.99, time stop 10:25:01
+CANDLE 10:05 NIFTY     | ... | VPIN=0.477 pct=100 flow=-0.74 S5=-1(toxic selling: VPIN pct 100, net flow -0.74, futures below VWAP 26105.22) | ATR=6.14 | KRONOS votes=- median=-% (-s) | DECISION=ENTER PE | skip=-
+TRADE CLOSED #1 NIFTY NIFTY-Dec2026-26000-PE qty=65 entry=100.00 exit=107.95 gross=+516.75 charges=63.60 net=+453.15 | day net=+453.15 | scalp target: NIFTY futures 26077.59 reached 26077.64 (+9.3 pts)
+...
+Exits: scalp target 1 | won 1 of 1 after charges (avg win 453.15, avg loss -)
+```
+
+The other exits, and the two filters, read like this:
+
+```
+TRADE CLOSED #1 ... | scalp stop: NIFTY futures 26093.04 crossed 26092.99 (-6.2 pts)
+SCALP #1 breakeven: NIFTY futures 26083.16 reached 26083.78 -> futures stop moved to the entry 26086.85
+TRADE CLOSED #1 ... | breakeven stop: NIFTY futures 26086.95 back at the entry 26086.85
+TRADE CLOSED #1 ... | time stop: 20 min (NIFTY futures price stale)
+CANDLE 10:05 NIFTY     | ... S5=+0(toxic selling: VPIN pct 100, net flow -0.74, but futures 26086.85 not below VWAP 25839.00) | ... | DECISION=NO TRADE | skip=S5 no signal
+CANDLE 10:05 NIFTY     | ... | DECISION=SKIP | skip=entry pause 10:00-10:30
+```
+
+The `Exits:` line in the EOD summary counts each kind of exit and says how many trades won after charges.
+
+A replay (`VPIN_REPLAY_DAYS`) logs lines like these (from the offline test's made-up data, not a real result), then the GRID table ([how to read it](#reading-the-grid-table)):
+
+```
+Rules: entries 09:30-14:30 (paused 11:30-13:15), max 3 a day, 1 candle cooldown, VPIN pct >= 80 and net flow of the last 5 buckets >= 0.15, VWAP filter, flow exit on, scalp exits: futures target 1.5 ATR, stop 1 ATR (reward : risk 1.5 : 1), time stop 20 min, breakeven off | ATR(14) of 5-minute futures candles, square-off 15:15
+REPLAY NIFTY NIFTY-Dec2026-FUT: 5325 one-minute bars, sessions 2026-12-03 .. 2026-12-07 (3), computed in 0.0s
+REPLAY NIFTY 2026-12-07 PE in 09:40 @ 25900.00 -> out 09:42 @ 25889.14 (target) | +10.9 pts | at entry VPIN pct 100 flow -0.96 ATR 7.24
+REPLAY NIFTY 2026-12-07 PE in 09:50 @ 25860.00 -> out 09:53 @ 25844.85 (target) | +15.1 pts | at entry VPIN pct 100 flow -1.00 ATR 10.10
+REPLAY NIFTY 2026-12-07 PE in 10:00 @ 25820.00 -> out 10:04 @ 25800.56 (target) | +19.4 pts | at entry VPIN pct 100 flow -1.00 ATR 12.96
+REPLAY NIFTY result: 3 trades, 3 won (100%), net +45.4 futures pts (avg +15.1, best +19.4, worst +10.9)
+REPLAY NIFTY rough option P&L: +45.4 pts x 0.5 delta x 65 qty = Rs +1477 before option decay, less est. charges Rs 188 (Rs 63 a trade) = Rs +1289
 REPLAY NIFTY signals: 11 in the entry window (CE 0 / PE 11); futures move in the signal's direction after 15 min avg +60.0 pts (right 100%), 30 min avg +120.0 pts (right 100%)
+GRID NIFTY: 3 sessions; net of 3.0 futures pts a trade (charges Rs 63 / (0.5 delta x 65 qty) = 1.9, + 1.0 slippage); each row changes one setting from yours
+...
 REPLAY BANKNIFTY result: no trades
 ```
 
@@ -585,7 +779,7 @@ pip install -r requirements-dev.txt          # CPU-only torch comes from downloa
 python tools/download_weights.py             # pinned Kronos weights into ./weights (SHA-256 checked)
 ```
 
-**Run the tests** (offline, about 20 s):
+**Run the tests** (offline, about a minute):
 
 ```bash
 python -m pytest -q tests
@@ -625,6 +819,11 @@ python tools/run_local.py --dry-run --set DAILY_LOSS_CAP=1500 --set KRONOS_ENGIN
   - history timestamp detection
 - Kronos:
   - the NumPy engine against the official PyTorch model, token for token
+- VPIN and scalp mode:
+  - VPIN, its percentile and the net flow; the replay's one-pass computation against the live one at every candle
+  - ATR across session gaps, the scalp levels, the order of the exits, breakeven and stale prices
+  - the VWAP filter and the entry pause
+  - replay exits inside a 1-minute bar, and the GRID table
 - Full sessions against a fake Dhan API:
   - entry, stop, breakeven, trailing and stop fills
   - stop-limit chase, EMA exit, 15:15 square-off and loss cap
@@ -632,6 +831,7 @@ python tools/run_local.py --dry-run --set DAILY_LOSS_CAP=1500 --set KRONOS_ENGIN
   - DRY_RUN making no order calls, spread and position checks
   - restart adoption
   - Super Order mode
+  - scalp target, stop, breakeven and time-stop exits
   - start-up on a holiday and with missing credentials
 
 ---
@@ -643,7 +843,8 @@ python tools/run_local.py --dry-run --set DAILY_LOSS_CAP=1500 --set KRONOS_ENGIN
 - **"OI up + close up" in S1:** OI rose on this candle, and the futures close rose versus the previous candle.
 - **"Crossed within the last 3 candles":** the cross happened on this candle or one of the 2 before it.
 - **"Crossed EMA9 more than 2 times in the last 6 candles"** counts crossings in either direction. A close that only touches the EMA keeps its previous side.
-- **VWAP is the exchange's ATP** for the futures contract, taken from the feed. If no ATP is available, a session VWAP built from today's candles is used.
+- **VWAP is the exchange's ATP** for the futures contract, taken from the feed. If no ATP is available, a session VWAP built from today's candles is used. The replay has no ATP, so its VWAP filter uses a VWAP from the 1-minute bars (typical price × volume).
+- **ATR** is the simple average of the true range of the last 14 five-minute futures candles. A session's first candle uses only its own high − low, so the overnight gap does not inflate it.
 - **Daily loss cap:** realised P&L + open mark-to-market − estimated charges (both legs) ≤ −₹2,000. Breaching it exits the position and stops entries for the day. The initial stop is sized so that a stop-out stays inside the remaining budget.
 
 ### Things that can go wrong
@@ -663,6 +864,14 @@ python tools/run_local.py --dry-run --set DAILY_LOSS_CAP=1500 --set KRONOS_ENGIN
   - Past sessions are therefore sized by their own volume, which keeps the VPIN history comparable. A simulation of a roll with the older 5-day-average sizing gave almost no signals for two weeks after expiry.
   - Today's bucket size still comes from earlier sessions, so on the expiry day and the day after, VPIN can read a little high or low.
 - **S5 needs history:** with no 1-minute history (a new contract, or the API failing at start-up) it stays at 0 and logs why. The live bars build it up again over the following sessions.
+- **Scalp exits are judged on the futures price, but the order is on the option.**
+  - The exit fills at the option's bid when the futures touch the level, not at a fixed premium.
+  - At 0.5 delta, a 1.5 ATR futures target is worth about 0.75 ATR on the option, less time decay and the spread.
+- **The replay is an approximation:**
+  - Its costs leave out option decay ([scalp mode](#scalp-mode-the-nb_vpin_scalppy-variant)).
+  - Inside each 1-minute bar it assumes the price went open → adverse extreme → favourable extreme → close. So when one bar touches both the stop and the target, it counts the stop.
+  - It replays each index on its own. Live, only one position is open at a time, so when both indices signal together there are fewer live trades than the two replays add up to.
+- **The GRID table invites overfitting.** It has 14 rows, and on a few dozen trades one of them will look better by luck. A setting picked as the best row needs to prove itself on later sessions.
 
 ---
 

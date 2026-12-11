@@ -130,9 +130,11 @@ class Harness:
         s.check_kill_switches(at_start=True)
 
     # ---------------------------------------------------------------- feed
-    def candle(self, start, moves):
-        """Feed one 5-min candle. moves: {underlying: +1 bullish flow / -1 bearish / 0 flat}."""
+    def candle(self, start, moves, atp=None):
+        """Feed one 5-min candle. moves: {underlying: +1 bullish flow / -1 bearish / 0 flat}; atp: {underlying:
+        the futures' average traded price (VWAP) to send instead of the default}."""
         s = self.s
+        atps = dict(atp or {})
         for i in range(298):
             t = start + 0.5 + i
             self.clock.t = t
@@ -149,7 +151,7 @@ class Harness:
                 heavy, light = 300, 200
                 bids = [(trade - 0.1 * (k + 1), heavy if d >= 0 else light) for k in range(5)]
                 asks = [(trade + 0.1 * (k + 1), light if d >= 0 else heavy) for k in range(5)]
-                atp = FUT[name] * (1 - 0.0002 * d)
+                atp = atps.get(name, FUT[name] * (1 - 0.0002 * d))
                 oi = int(1e7 + 50_000) if d else int(1e7 - 40_000)      # buildup: OI rises either way
                 pk += full(int(us.fut.security_id), trade, int(t), self.vol[name], atp=atp, oi=oi, bids=bids,
                            asks=asks)
@@ -167,6 +169,13 @@ class Harness:
             pk = full(sid, ltp, int(self.clock.t), self.opt_vol, bids=[(bid - 0.05 * k, 650) for k in range(5)],
                       asks=[(ask + 0.05 * k, 650) for k in range(5)])
             self.s.live.on_market_packets(F.parse_market_feed(pk), recv=self.clock.t)
+
+    def fut_tick(self, name, price):
+        """One futures trade at `price` now (the scalp exits watch the futures LTP)."""
+        us = self.s.u[name]
+        self.vol[name] = self.vol.get(name, 1_000_000) + 650
+        pk = full(int(us.fut.security_id), price, int(self.clock.t), self.vol[name], atp=FUT[name], oi=int(1e7))
+        self.s.live.on_market_packets(F.parse_market_feed(pk), recv=self.clock.t)
 
     def last_option_sid(self):
         return [o for o in self.dhan.orders.values()][-1]["securityId"]
@@ -670,3 +679,127 @@ def test_variant_vpin_one_minute_reconcile_replaces_tick_bars():
     assert len(df) == 5 and (df["src"] == "api").all() and (df["volume"] == 40000.0).all()
     calls = [kw for name, kw in h.dhan.calls if name == "intraday_minute_data" and kw["interval"] == 1]
     assert len(calls) == 2 * 2                                  # warm-up + reconcile, both indices
+
+
+# --------------------------------------------------------------- scalp mode
+SCALP = dict(VPIN, SCALP_MODE=True)
+
+
+def scalp_entry(caplog, **over):
+    caplog.set_level("INFO")
+    h = Harness(minutes=vpin_minutes(-4.0), **dict(SCALP, **over))
+    h.start()
+    prime_option_book(h)
+    h.candle(at("10:00:00"), {"NIFTY": -1, "BANKNIFTY": 0})
+    h.evaluate(at("10:05:00"))
+    pos = h.s.position
+    assert pos is not None and pos.side == "PE" and pos.scalp is not None, caplog.text[-3000:]
+    return h, pos, pos.scalp
+
+
+def test_scalp_plan_and_target_exit(caplog):
+    h, pos, p = scalp_entry(caplog)
+    assert "SCALP PLAN #1 NIFTY PE: futures" in caplog.text and "| ATR=" in caplog.text
+    us = h.s.u["NIFTY"]
+    assert p.atr == pytest.approx(us.atr) and p.atr > 0
+    assert p.target == pytest.approx(p.entry - 1.5 * p.atr) and p.stop == pytest.approx(p.entry + 1.0 * p.atr)
+    assert p.deadline == pytest.approx(pos.entry_ts + 20 * 60)
+    h.option_market(104.0)
+    h.fut_tick("NIFTY", p.entry - 0.7 * p.atr)                 # halfway to the target: hold
+    h.manage()
+    assert h.s.position is pos
+    h.fut_tick("NIFTY", p.target - 0.05)
+    h.option_market(108.0, bid=107.95)
+    h.manage()
+    assert h.s.position is None, caplog.text[-2000:]
+    t = h.s.risk.trades[0]
+    assert t.exit_reason.startswith("scalp target: NIFTY futures") and t.exit_price == pytest.approx(107.95)
+    (sl,) = h.orders("SELL")                                    # the exchange stop (the backstop throughout) ...
+    assert sl["orderType"] == "LIMIT" and sl["orderStatus"] == "TRADED"        # ... converted into the exit
+    assert [kw["type"] for name, kw in h.dhan.calls if name == "place_order" and kw["side"] == "SELL"] == ["STOP_LOSS"]
+    h.s.eod_summary()
+    assert "Exits: scalp target 1 | won 1 of 1 after charges" in caplog.text
+
+
+def test_scalp_stop_exit(caplog):
+    h, pos, p = scalp_entry(caplog)
+    h.fut_tick("NIFTY", p.stop + 0.05)                          # futures rally against the put
+    h.option_market(95.0, bid=94.95)
+    h.manage()
+    assert h.s.position is None
+    t = h.s.risk.trades[0]
+    assert t.exit_reason.startswith("scalp stop: NIFTY futures") and t.exit_price == pytest.approx(94.95)
+
+
+def test_scalp_breakeven_then_stop_at_entry(caplog):
+    h, pos, p = scalp_entry(caplog, SCALP_BREAKEVEN_ATR=0.5, SCALP_TARGET_ATR=3.0)
+    h.option_market(103.0)
+    h.fut_tick("NIFTY", p.entry - 0.6 * p.atr)
+    h.manage()
+    assert p.be_done and p.stop == p.entry and "SCALP #1 breakeven" in caplog.text
+    h.fut_tick("NIFTY", p.entry + 0.1)
+    h.option_market(99.5, bid=99.45)
+    h.manage()
+    assert h.s.position is None and h.s.risk.trades[0].exit_reason.startswith("breakeven stop: NIFTY futures")
+
+
+def test_scalp_time_stop_needs_no_fresh_price(caplog):
+    h, pos, p = scalp_entry(caplog)
+    h.option_market(100.5, bid=100.45)
+    h.clock.t = p.deadline - 2.0                                # no futures ticks since the entry: price stale
+    h.manage()
+    assert h.s.position is None, caplog.text[-2000:]
+    assert h.s.risk.trades[0].exit_reason == "time stop: 20 min (NIFTY futures price stale)"
+
+
+def test_scalp_plan_set_later_when_no_fresh_price_at_entry(caplog):
+    h, pos, p = scalp_entry(caplog)
+    pos.scalp, pos.adopted = None, True                         # as after a restart: no plan yet
+    h.clock.t += 30
+    h.manage()
+    assert pos.scalp is None and h.s.position is pos            # still no fresh futures price: wait
+    h.fut_tick("NIFTY", p.entry + 3.0)
+    h.manage()
+    assert pos.scalp is not None and pos.scalp.entry == pytest.approx(p.entry + 3.0)
+    assert "(adopted after a restart: levels from the futures price now)" in caplog.text
+
+
+def test_scalp_needs_atr(caplog):
+    caplog.set_level("INFO")
+    h = Harness(minutes=vpin_minutes(-4.0), **dict(SCALP, SCALP_ATR_PERIOD=10000))
+    h.start()
+    prime_option_book(h)
+    h.candle(at("10:00:00"), {"NIFTY": -1, "BANKNIFTY": 0})
+    h.evaluate(at("10:05:00"))
+    assert h.s.position is None and "scalp: no ATR(10000) of the futures candles" in caplog.text
+
+
+def test_vwap_filter_keeps_s5_with_the_trend(caplog):
+    caplog.set_level("INFO")
+    h = Harness(minutes=vpin_minutes(-4.0), **dict(VPIN, VPIN_VWAP_FILTER=True))
+    h.start()
+    prime_option_book(h)
+    h.candle(at("10:00:00"), {"NIFTY": -1, "BANKNIFTY": 0}, atp={"NIFTY": FUT["NIFTY"] * 0.99})
+    h.evaluate(at("10:05:00"))                                  # selling, but the futures are above their VWAP
+    assert h.s.position is None and "not below VWAP" in caplog.text
+    h2 = Harness(minutes=vpin_minutes(-4.0), **dict(VPIN, VPIN_VWAP_FILTER=True))
+    h2.start()
+    prime_option_book(h2)
+    h2.candle(at("10:00:00"), {"NIFTY": -1, "BANKNIFTY": 0})    # default ATP is above the falling futures
+    h2.evaluate(at("10:05:00"))
+    assert h2.s.position is not None and "futures below VWAP" in caplog.text
+
+
+def test_entry_pause_blocks_entries(caplog):
+    caplog.set_level("INFO")
+    h = Harness(minutes=vpin_minutes(-4.0), **dict(VPIN, ENTRY_PAUSE="10:00-10:30"))
+    h.start()
+    prime_option_book(h)
+    h.candle(at("10:00:00"), {"NIFTY": -1, "BANKNIFTY": 0})
+    h.evaluate(at("10:05:00"))
+    assert h.s.position is None and "skip=entry pause 10:00-10:30" in caplog.text
+
+
+def test_bad_entry_pause_is_rejected():
+    with pytest.raises(ValueError, match="ENTRY_PAUSE"):
+        main.Strategy(main.build_config({"ENTRY_PAUSE": "lunch"}))

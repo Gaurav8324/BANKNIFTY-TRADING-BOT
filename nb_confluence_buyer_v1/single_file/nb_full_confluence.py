@@ -5,6 +5,7 @@
 # the chosen signals (SIGNALS below) agree on the same closed 5-minute candle:
 #   S1 futures OI buildup  S2 index close vs EMA9  S3 futures order flow  S4 Kronos AI
 #   S5 VPIN flow toxicity (futures volume, buy/sell split per 1-minute bar)
+# Optional scalp exits (SCALP_MODE): futures target / stop / time stop sized in ATR.
 # Never sells options short. See README.md for setup, schedule and assumptions.
 # =============================================================================
 
@@ -34,6 +35,7 @@ SESSION_START = "09:15"
 SESSION_END = "15:30"
 ENTRY_START = "09:30"              # new entries allowed from (candle close time)
 ENTRY_END = "14:30"                # ... until (inclusive)
+ENTRY_PAUSE = ""                   # e.g. "11:30-13:15": no new entries from 11:30 until 13:15 (lunch lull)
 SQUARE_OFF_TIME = "15:15"
 EOD_SUMMARY_TIME = "15:20"         # print the EOD report, then stop if flat
 EVAL_DELAY_SECONDS = 1.5           # evaluate this long after each 5-min boundary (< 5 s)
@@ -106,8 +108,10 @@ VPIN_MIN_HISTORY_BUCKETS = 100     # the percentile needs at least this many pas
 VPIN_FLOW_BUCKETS = 5              # direction = net buy-sell volume of the last 5 buckets ...
 VPIN_FLOW_MIN = 0.15               # ... at least 15% of their volume (+ CE, - PE)
 VPIN_EXIT_ON_FLOW_FLIP = True      # with S5: exit when that net flow turns this far against the position
-VPIN_REPLAY_DAYS = 0               # >0: do not trade; replay S5 over the last N sessions of Dhan's 1-minute
-                                   #     futures history, log each trade in futures points, then stop (max 45)
+VPIN_VWAP_FILTER = False           # True: S5 buys CE only above the futures VWAP and PE only below (with the trend)
+VPIN_REPLAY_DAYS = 0               # >0: do not trade; replay S5 (with these settings) over the last N sessions of
+                                   #     Dhan's 1-minute futures history, log each trade in futures points and a
+                                   #     table of variations of the settings, then stop (max 45)
 
 # --- risk ------------------------------------------------------------------------------
 MAX_OPEN_POSITIONS = 1
@@ -135,6 +139,15 @@ STOP_TRIGGER_GRACE_SECONDS = 3.0  # triggered stop-limit not filled after this -
 EXIT_CHASE_SECONDS = 2.0
 EXIT_MAX_ATTEMPTS = 8
 SUPER_ORDER_TARGET_PCT = 300.0     # far target (no fixed target is wanted)
+
+# --- scalp exits (on the futures price, sized in ATR of 5-minute futures candles) --------------------
+SCALP_MODE = False                 # True: also exit at the futures target / stop / time limit below; the
+                                   #   option's exchange stop-loss (SL_PCT) stays as the backstop
+SCALP_ATR_PERIOD = 14              # ATR = mean true range of the last 14 five-minute futures candles
+SCALP_TARGET_ATR = 1.5             # book the profit when the futures move 1.5 ATR in the trade's favour
+SCALP_STOP_ATR = 1.0               # cut the loss when they move 1.0 ATR against it (reward : risk 1.5 : 1)
+SCALP_TIME_STOP_MINUTES = 20       # exit after 20 minutes whatever the price (0 = off)
+SCALP_BREAKEVEN_ATR = 0.0          # >0: move the futures stop to the entry price after this much profit
 
 # --- charges (estimates; Rs and %) ----------------------------------------------------------
 BROKERAGE_PER_ORDER = 20.0
@@ -171,7 +184,7 @@ _CONFIG = {    # every CONFIG setting above, by name (tests check this list is c
     "TIE_BREAK_ORDER": TIE_BREAK_ORDER, "LOTS": LOTS,
     "FUT_ROLL_ON_EXPIRY_DAY": FUT_ROLL_ON_EXPIRY_DAY,
     "INSTRUMENT_MASTER_URL": INSTRUMENT_MASTER_URL, "SESSION_START": SESSION_START,
-    "SESSION_END": SESSION_END, "ENTRY_START": ENTRY_START, "ENTRY_END": ENTRY_END,
+    "SESSION_END": SESSION_END, "ENTRY_START": ENTRY_START, "ENTRY_END": ENTRY_END, "ENTRY_PAUSE": ENTRY_PAUSE,
     "SQUARE_OFF_TIME": SQUARE_OFF_TIME, "EOD_SUMMARY_TIME": EOD_SUMMARY_TIME,
     "EVAL_DELAY_SECONDS": EVAL_DELAY_SECONDS, "RECONCILE_DELAY_SECONDS": RECONCILE_DELAY_SECONDS,
     "HISTORY_DAYS": HISTORY_DAYS, "HISTORY_DAYS_MAX": HISTORY_DAYS_MAX,
@@ -202,7 +215,7 @@ _CONFIG = {    # every CONFIG setting above, by name (tests check this list is c
     "VPIN_CDF_MIN": VPIN_CDF_MIN, "VPIN_CDF_BUCKETS": VPIN_CDF_BUCKETS,
     "VPIN_MIN_HISTORY_BUCKETS": VPIN_MIN_HISTORY_BUCKETS, "VPIN_FLOW_BUCKETS": VPIN_FLOW_BUCKETS,
     "VPIN_FLOW_MIN": VPIN_FLOW_MIN, "VPIN_EXIT_ON_FLOW_FLIP": VPIN_EXIT_ON_FLOW_FLIP,
-    "VPIN_REPLAY_DAYS": VPIN_REPLAY_DAYS,
+    "VPIN_VWAP_FILTER": VPIN_VWAP_FILTER, "VPIN_REPLAY_DAYS": VPIN_REPLAY_DAYS,
     "MAX_OPEN_POSITIONS": MAX_OPEN_POSITIONS, "MAX_ENTRIES_PER_DAY": MAX_ENTRIES_PER_DAY,
     "COOLDOWN_CANDLES_AFTER_EXIT": COOLDOWN_CANDLES_AFTER_EXIT, "DAILY_LOSS_CAP": DAILY_LOSS_CAP,
     "MAX_SPREAD_PCT": MAX_SPREAD_PCT, "FUNDS_BUFFER_PCT": FUNDS_BUFFER_PCT,
@@ -216,7 +229,10 @@ _CONFIG = {    # every CONFIG setting above, by name (tests check this list is c
     "POSITION_RECONCILE_SECONDS": POSITION_RECONCILE_SECONDS,
     "STOP_TRIGGER_GRACE_SECONDS": STOP_TRIGGER_GRACE_SECONDS,
     "EXIT_CHASE_SECONDS": EXIT_CHASE_SECONDS, "EXIT_MAX_ATTEMPTS": EXIT_MAX_ATTEMPTS,
-    "SUPER_ORDER_TARGET_PCT": SUPER_ORDER_TARGET_PCT, "BROKERAGE_PER_ORDER": BROKERAGE_PER_ORDER,
+    "SUPER_ORDER_TARGET_PCT": SUPER_ORDER_TARGET_PCT, "SCALP_MODE": SCALP_MODE,
+    "SCALP_ATR_PERIOD": SCALP_ATR_PERIOD, "SCALP_TARGET_ATR": SCALP_TARGET_ATR, "SCALP_STOP_ATR": SCALP_STOP_ATR,
+    "SCALP_TIME_STOP_MINUTES": SCALP_TIME_STOP_MINUTES, "SCALP_BREAKEVEN_ATR": SCALP_BREAKEVEN_ATR,
+    "BROKERAGE_PER_ORDER": BROKERAGE_PER_ORDER,
     "STT_SELL_PCT": STT_SELL_PCT, "TXN_PCT": TXN_PCT, "SEBI_PCT": SEBI_PCT,
     "STAMP_BUY_PCT": STAMP_BUY_PCT, "IPFT_PCT": IPFT_PCT, "GST_PCT": GST_PCT,
     "HTTP_TIMEOUT_SECONDS": HTTP_TIMEOUT_SECONDS, "ORDER_RATE_PER_SEC": ORDER_RATE_PER_SEC,
@@ -244,6 +260,9 @@ Stop rules (all prices are option premiums):
   at +BREAKEVEN_TRIGGER_PCT%: SL -> entry (only ever moves up).
   above +TRAIL_START_PCT%: SL = highest premium seen * (1 - TRAIL_GAP_PCT%),
                         modified only when it rises by >= TRAIL_STEP_PCT% of entry.
+
+Scalp exits (SCALP_MODE) are levels on the FUTURES price, in ATR of 5-minute futures candles:
+target, stop, optional breakeven and a time stop. The option's exchange stop stays as the backstop.
 """
 
 import logging
@@ -354,6 +373,9 @@ class DayRisk:
             return "halted: %s" % self.halt_reason
         if now_hhmm < c.ENTRY_START or now_hhmm > c.ENTRY_END:
             return "outside entry window %s-%s" % (c.ENTRY_START, c.ENTRY_END)
+        for a, z in pause_windows(c.ENTRY_PAUSE):
+            if a <= now_hhmm < z:
+                return "entry pause %s-%s" % (a, z)
         if open_positions >= int(c.MAX_OPEN_POSITIONS):
             return "max open positions (%d)" % c.MAX_OPEN_POSITIONS
         if self.entries >= int(c.MAX_ENTRIES_PER_DAY):
@@ -413,11 +435,94 @@ def stop_limit_price(trigger, tick, cfg):
     return max(tick, round_tick(trigger - buf, tick, "down"))
 
 
+# --------------------------------------------------------------------------- #
+# entry pause windows
+# --------------------------------------------------------------------------- #
+def _rk_hhmm(s):
+    """'9:30' / '09:30' -> '09:30'; None if it is not a clock time."""
+    hh, sep, mm = str(s).strip().partition(":")
+    if not sep or not hh.isdigit() or not mm.isdigit() or len(mm) != 2:
+        return None
+    h, m = int(hh), int(mm)
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        return None
+    return "%02d:%02d" % (h, m)
+
+
+def pause_windows(text):
+    """ENTRY_PAUSE text -> [(start, end), ...] as "HH:MM" strings. "11:30-13:15" pauses new entries
+    from 11:30 up to, not including, 13:15; several windows are separated by commas. Raises ValueError
+    on anything else."""
+    out = []
+    for part in str(text or "").replace(";", ",").split(","):
+        if not part.strip():
+            continue
+        a, sep, z = part.partition("-")
+        a, z = _rk_hhmm(a), _rk_hhmm(z)
+        if not sep or a is None or z is None or a >= z:
+            raise ValueError("ENTRY_PAUSE: %r is not HH:MM-HH:MM with the start before the end" % part.strip())
+        out.append((a, z))
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# scalp exits: target, stop and time limit on the FUTURES price, sized in ATR
+# --------------------------------------------------------------------------- #
+@dataclass
+class ScalpPlan:
+    direction: int            # +1 long the index (CE), -1 short it (PE)
+    entry: float              # futures price at entry
+    atr: float                # ATR of 5-minute futures candles at entry
+    target: float             # futures price that takes the profit (NaN: no target)
+    stop: float               # futures price that cuts the loss (NaN: no stop)
+    deadline: float           # epoch seconds of the time stop (0: none)
+    be_trigger: float         # futures price that moves the stop to the entry (NaN: no breakeven)
+    be_done: bool = False
+
+
+def scalp_plan(direction, fut_entry, atr, entry_ts, target_atr=1.5, stop_atr=1.0, time_stop_minutes=20,
+               breakeven_atr=0.0):
+    """Levels for one trade: target / stop / breakeven trigger at the given multiples of ATR from the
+    futures entry price (0 = not used) and a time stop `time_stop_minutes` after entry (0 = none)."""
+    d = 1 if direction > 0 else -1
+    nan = float("nan")
+    e, a = float(fut_entry), float(atr)
+    return ScalpPlan(d, e, a,
+                     e + d * float(target_atr) * a if target_atr and target_atr > 0 else nan,
+                     e - d * float(stop_atr) * a if stop_atr and stop_atr > 0 else nan,
+                     float(entry_ts) + 60.0 * float(time_stop_minutes) if time_stop_minutes and time_stop_minutes > 0
+                     else 0.0,
+                     e + d * float(breakeven_atr) * a if breakeven_atr and breakeven_atr > 0 else nan)
+
+
+def scalp_exit(plan, fut_px, now_ts):
+    """("stop" | "target" | "time" | "", level) for the futures price `fut_px` at `now_ts`.
+
+    The stop is checked first, then the target, then the time stop (which needs no price: pass NaN
+    when the futures price is stale). When the price reaches the breakeven trigger the stop moves to
+    the entry price (plan.be_done turns True); the next price at or beyond the entry then stops out."""
+    d = plan.direction
+    px = float(fut_px)
+    if math.isfinite(px):
+        if math.isfinite(plan.stop) and d * (px - plan.stop) <= 0:
+            return "stop", plan.stop
+        if math.isfinite(plan.target) and d * (px - plan.target) >= 0:
+            return "target", plan.target
+    if plan.deadline and now_ts >= plan.deadline:
+        return "time", float("nan")
+    if math.isfinite(px) and not plan.be_done and math.isfinite(plan.be_trigger) and d * (px - plan.be_trigger) >= 0:
+        plan.be_done = True
+        if not math.isfinite(plan.stop) or d * (plan.entry - plan.stop) > 0:
+            plan.stop = plan.entry
+    return "", float("nan")
+
+
 # =============================================================================
 # module: signals.py
 # =============================================================================
 """
-signals.py - S1 (OI), S2 (price/EMA9), S3 (order flow) and the EMA9 exit rule.
+signals.py - S1 (OI), S2 (price/EMA9), S3 (order flow), the EMA9 exit rule and the ATR
+behind the scalp exits.
 
 Pure functions over closed-candle arrays (oldest first, last element = the
 candle that just closed). Each returns a Signal: direction +1 bullish, -1
@@ -428,6 +533,7 @@ import math
 from dataclasses import dataclass, field
 
 import numpy as np
+import pandas as pd
 
 
 @dataclass
@@ -565,6 +671,30 @@ def ema_exit(close, direction, period=9, mode="close"):
     return bool(c[-1] > e[-1]), float(e[-1])
 
 
+def candle_atr(starts, highs, lows, closes, period=14):
+    """ATR after each candle: the mean true range of the last `period` candles (NaN before that).
+
+    True range = max(high - low, |high - previous close|, |low - previous close|), except that a
+    session's first candle counts only its own high - low (the overnight gap is not intraday range).
+    `starts` are candle start times (UTC epoch seconds); sessions are IST days."""
+    h = np.asarray(highs, dtype=float)
+    lo = np.asarray(lows, dtype=float)
+    c = np.asarray(closes, dtype=float)
+    n = len(c)
+    if n == 0:
+        return np.full(0, np.nan)
+    day = (np.asarray(starts, dtype=np.int64) + 19800) // 86400
+    pc = np.full(n, np.nan)
+    pc[1:] = c[:-1]
+    pc[1:][day[1:] != day[:-1]] = np.nan
+    tr = h - lo
+    with np.errstate(invalid="ignore"):
+        gap = np.maximum(np.abs(h - pc), np.abs(lo - pc))
+        tr = np.where(np.isfinite(pc) & (gap > tr), gap, tr)
+    p = max(1, int(period))
+    return pd.Series(tr).rolling(p, min_periods=p).mean().to_numpy(dtype=float)
+
+
 # --------------------------------------------------------------------------- #
 # S3 - order flow on the futures candle
 # --------------------------------------------------------------------------- #
@@ -631,7 +761,7 @@ Pure functions over a DataFrame of 1-minute bars (index = bar start, UTC epoch s
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
@@ -864,6 +994,23 @@ def vpin_flow_against(r, direction, flow_min=0.15):
     return r.flow <= -flow_min if direction > 0 else r.flow >= flow_min
 
 
+def s5_vwap_filter(sig, close, vwap):
+    """S5 only with the session's trend: CE when the futures close above their VWAP, PE when below."""
+    if sig.direction == 0:
+        return sig
+    c = float(close) if close is not None else float("nan")
+    w = float(vwap) if vwap is not None else float("nan")
+    v = dict(sig.values, vwap=w)
+    if not (math.isfinite(c) and math.isfinite(w)):
+        return Signal(0, sig.reason + ", but the futures VWAP is unknown", v)
+    if sig.direction > 0 and c <= w:
+        return Signal(0, sig.reason + ", but futures %.2f not above VWAP %.2f" % (c, w), v)
+    if sig.direction < 0 and c >= w:
+        return Signal(0, sig.reason + ", but futures %.2f not below VWAP %.2f" % (c, w), v)
+    return Signal(sig.direction, sig.reason + ", futures %s VWAP %.2f" % ("above" if sig.direction > 0 else "below", w),
+                  v)
+
+
 # --------------------------------------------------------------------------- #
 # replay over history (VPIN_REPLAY_DAYS): how S5 would have traded, in futures points
 # --------------------------------------------------------------------------- #
@@ -875,10 +1022,58 @@ class ReplayTrade:
     exit_ts: int = 0
     exit: float = float("nan")
     reason: str = ""
+    plan: object = None                # ScalpPlan with the scalp exits, None for S5's own exits only
 
     @property
     def points(self):
         return self.direction * (self.exit - self.entry)
+
+
+@dataclass
+class ReplayState:
+    ts: int                            # 5-minute boundary (epoch seconds)
+    px: float                          # futures close of the day's last 1-minute bar that ended by ts
+    r: VpinResult                      # VPIN exactly as compute_vpin(df, ts) gives it
+    vwap: float                        # the day's futures VWAP (typical price x volume of its bars) up to ts
+    atr: float                         # ATR of the 5-minute candles (made of the 1-minute bars) closed by ts
+
+
+@dataclass
+class ReplayData:
+    starts: np.ndarray                 # the 1-minute bars (finite prices only), oldest first
+    opens: np.ndarray
+    highs: np.ndarray
+    lows: np.ndarray
+    closes: np.ndarray
+    days: np.ndarray
+    replay_days: list                  # the replayed IST day numbers
+    states: dict                       # day -> [ReplayState] in time order
+
+
+@dataclass
+class ReplayRule:
+    name: str = "your settings"
+    cdf_min: float = 0.80              # S5 thresholds
+    flow_min: float = 0.15
+    vwap_filter: bool = False          # CE only above the futures VWAP, PE only below
+    pause: tuple = ()                  # (("11:30", "13:15"), ...): no new entries in these windows
+    target_atr: float = 0.0            # scalp exits on the futures price, in ATR (0 = not used)
+    stop_atr: float = 0.0
+    time_stop: int = 0                 # minutes (0 = none)
+    breakeven_atr: float = 0.0
+    flow_exit: bool = True             # exit when the net flow turns flow_min against the position
+
+    @property
+    def scalp(self):
+        return self.target_atr > 0 or self.stop_atr > 0 or self.time_stop > 0 or self.breakeven_atr > 0
+
+    @property
+    def needs_atr(self):
+        return self.target_atr > 0 or self.stop_atr > 0 or self.breakeven_atr > 0
+
+    def key(self):
+        return (self.cdf_min, self.flow_min, self.vwap_filter, tuple(self.pause), self.target_atr, self.stop_atr,
+                self.time_stop, self.breakeven_atr, self.flow_exit)
 
 
 def vp_hhmm(ts):
@@ -887,79 +1082,298 @@ def vp_hhmm(ts):
     return "%02d:%02d" % (t // 3600, t // 60 % 60)
 
 
-def vpin_replay(df, sessions, entry_start="09:30", entry_end="14:30", square_off="15:15", cooldown=1,
-                max_entries=2, flow_exit=True, cdf_min=0.80, flow_min=0.15, horizons=(15, 30, 60), **vpin_kw):
-    """Replay S5 over the last `sessions` sessions of 1-minute futures bars, the way the strategy trades it.
+def vpin_states(df, sessions, atr_period=14, buckets_per_day=50, window=25, adv_days=5, sigma_bars=375,
+                cdf_buckets=500, flow_buckets=5, min_history=100, max_stale=600):
+    """VPIN (exactly as compute_vpin gives it), VWAP and ATR at every 5-minute boundary of the last
+    `sessions` sessions of 1-minute futures bars.
 
-    At each 5-minute boundary VPIN is computed from the bars closed by then (no look-ahead). With no
-    position, a signal inside the entry window enters at that boundary's futures price (one position at
-    a time, `max_entries` a day, `cooldown` full candles after an exit). A position exits when the net
-    flow turns against it (`flow_exit`), at `square_off`, or at the end of the day's data. Futures points
-    only: the option's stop, breakeven and trailing are not simulated.
+    One pass instead of a compute_vpin call per boundary: the buy/sell split and the buckets of earlier
+    sessions are the same at every boundary of a day; only that day's buckets (sized by the recent
+    average volume) are filled per replayed day."""
+    def col(name, fallback=None):
+        if name in df.columns:
+            return df[name].to_numpy(dtype=float)
+        return fallback
 
-    Returns (trades, signals, days): ReplayTrade list; one (ts, direction, cdf, flow, moves) per S5 signal
-    inside the entry window, `moves` = {minutes: futures change over that many minutes in the signal's
-    direction, NaN past the day's data}; and the replayed IST day numbers."""
-    trades, signals = [], []
     if df is None or len(df) == 0:
-        return trades, signals, []
+        z = np.zeros(0)
+        return ReplayData(np.zeros(0, dtype=np.int64), z, z, z, z, np.zeros(0, dtype=np.int64), [], {})
     starts = df.index.to_numpy(dtype=np.int64)
-    closes = df["close"].to_numpy(dtype=float)
-    ends = starts + _VP_BAR
+    opens, closes = col("open"), col("close")
+    highs, lows = col("high", np.maximum(opens, closes)), col("low", np.minimum(opens, closes))
+    vols = np.nan_to_num(col("volume"), nan=0.0)
+    ok = np.isfinite(opens) & np.isfinite(closes)
+    starts, opens, closes, highs, lows, vols = starts[ok], opens[ok], closes[ok], highs[ok], lows[ok], vols[ok]
+    highs = np.where(np.isfinite(highs), np.maximum(highs, np.maximum(opens, closes)), np.maximum(opens, closes))
+    lows = np.where(np.isfinite(lows), np.minimum(lows, np.minimum(opens, closes)), np.minimum(opens, closes))
     days = vp_days(starts)
-    replay_days = [int(d) for d in np.unique(days)][-int(sessions):]
-
-    def price_at(t, day):
-        """Close of the day's last bar that ended by t (None if none)."""
-        i = int(np.searchsorted(ends, t, side="right")) - 1
-        if i < 0 or int(days[i]) != day:
-            return None
-        return float(closes[i])
-
-    for day in replay_days:
-        idx = np.nonzero(days == day)[0]
-        first, last_end = int(starts[idx[0]]), int(ends[idx[-1]])
-        b = (first // 300 + 1) * 300
-        pos, entries, last_exit = None, 0, None
-        while b <= last_end:
-            px = price_at(b, day)
-            hhmm = vp_hhmm(b)
-            if px is None:
+    rd = ReplayData(starts, opens, highs, lows, closes, days, [], {})
+    if not len(starts):
+        return rd
+    ends = starts + _VP_BAR
+    uniq = np.unique(days)
+    rd.replay_days = [int(d) for d in uniq][-int(sessions):]
+    dp = vp_price_changes(days, opens, closes)
+    share = vp_buy_share(dp, vp_rolling_sigma(dp, sigma_bars))
+    past_sizes, _ = vp_bucket_sizes(days, vols, int(uniq[-1]) + 1, buckets_per_day, adv_days)
+    g = vp_fill_buckets(days, starts, vols, share, past_sizes)
+    # 5-minute candles of the bars and their ATR
+    cst = (starts // 300) * 300
+    first = np.nonzero(np.concatenate([[True], cst[1:] != cst[:-1]]))[0]
+    last = np.append(first[1:] - 1, len(cst) - 1)
+    c_end = cst[first] + 300
+    c_atr = candle_atr(cst[first], np.maximum.reduceat(highs, first), np.minimum.reduceat(lows, first),
+                       closes[last], atr_period)
+    tpv = (highs + lows + closes) / 3.0 * vols
+    for d in rd.replay_days:
+        idx = np.nonzero(days == d)[0]
+        lo, hi = int(idx[0]), int(idx[-1]) + 1
+        sizes_d, n_full = vp_bucket_sizes(days, vols, d, buckets_per_day, adv_days)
+        size_d = sizes_d.get(d)
+        if size_d:
+            bd = vp_fill_buckets(days[lo:hi], starts[lo:hi], vols[lo:hi], share[lo:hi], {d: size_d})
+            past = g["day"] < d
+            n_past = int(past.sum())
+            buy = np.concatenate([g["buy"][past], bd["buy"]])
+            sell = np.concatenate([g["sell"][past], bd["sell"]])
+            size = np.concatenate([g["size"][past], bd["size"]])
+            vp = vp_series(buy, sell, size, window)
+            today_ends = bd["end"] + _VP_BAR
+        pv, vv = np.cumsum(tpv[lo:hi]), np.cumsum(vols[lo:hi])
+        out = []
+        b = (int(starts[lo]) // 300 + 1) * 300
+        while b <= int(ends[hi - 1]):
+            j = int(np.searchsorted(ends, b, side="right")) - 1      # last bar (any day) closed by b
+            if j < lo:
                 b += 300
                 continue
-            r = compute_vpin(df, b, **vpin_kw)
+            r = VpinResult(bars=j + 1, sessions=n_full)
+            if not size_d:
+                r.reason = "VPIN warm-up: no earlier session to size the buckets"
+            else:
+                r.bucket_size = size_d
+                kt = int(np.searchsorted(today_ends, b, side="right"))
+                k = n_past + kt
+                r.buckets, r.buckets_today = k, kt
+                if k < window:
+                    r.reason = "VPIN warm-up: %d/%d buckets" % (k, window)
+                else:
+                    r.vpin = float(vp[k - 1])
+                    v = vp[:k]
+                    hist = v[np.isfinite(v)][:-1][-int(cdf_buckets):]
+                    if len(hist) < min_history:
+                        r.reason = "VPIN warm-up: %d/%d buckets of history" % (len(hist), min_history)
+                    else:
+                        r.cdf = float(((hist < r.vpin).sum() + 0.5 * (hist == r.vpin).sum()) / len(hist))
+                        if b - int(ends[j]) > max_stale:
+                            r.reason = "VPIN: no futures bars for %d min" % ((b - int(ends[j])) // 60)
+                        elif kt < flow_buckets:
+                            r.reason = "VPIN: %d/%d buckets completed today" % (kt, flow_buckets)
+                        else:
+                            r.flow = float((buy[k - flow_buckets:k] - sell[k - flow_buckets:k]).sum()
+                                           / size[k - flow_buckets:k].sum())
+                            r.ready, r.reason = True, "ok"
+            vw = float(pv[j - lo] / vv[j - lo]) if vv[j - lo] > 0 else float("nan")
+            ci = int(np.searchsorted(c_end, b, side="right")) - 1
+            out.append(ReplayState(int(b), float(closes[j]), r, vw, float(c_atr[ci]) if ci >= 0 else float("nan")))
+            b += 300
+        rd.states[d] = out
+    return rd
+
+
+def _vp_signal(st, rule):
+    """S5 at a replay boundary, with the rule's thresholds and VWAP filter."""
+    s = s5_vpin(st.r, rule.cdf_min, rule.flow_min)
+    return s5_vwap_filter(s, st.px, st.vwap) if rule.vwap_filter else s
+
+
+def _vp_minute_exit(rd, plan, i):
+    """Run 1-minute bar i through a scalp plan: (exit price, exit time, reason) or None.
+
+    Inside a bar the price is taken to go open -> adverse extreme -> favourable extreme -> close, so a
+    bar that touches both the stop and the target counts as a stop. A bar that opens beyond the stop
+    exits at its open; a target fills at the target price; the time stop at the close of the bar that
+    ends at the deadline."""
+    st = int(rd.starts[i])
+    o, h, lo, c = float(rd.opens[i]), float(rd.highs[i]), float(rd.lows[i]), float(rd.closes[i])
+    worst, best = (lo, h) if plan.direction > 0 else (h, lo)
+    for k, (px, t) in enumerate(((o, st), (worst, st + 20), (best, st + 40), (c, st + 59))):
+        kind, level = scalp_exit(plan, px, t)
+        if kind == "stop":
+            return (px if k == 0 else level), t + 1, "breakeven stop" if plan.be_done else "stop"
+        if kind == "target":
+            return level, t + 1, "target"
+        if kind == "time":                         # bars missing past the deadline: first price after it
+            return px, t + 1, "time stop"
+    if plan.deadline and st + _VP_BAR >= plan.deadline:
+        return c, st + _VP_BAR + 1, "time stop"
+    return None
+
+
+def _vp_scan(rd, pos, i, hi, upto):
+    """Feed the open position's 1-minute bars that ended by `upto` through its plan; next bar index."""
+    while i < hi and int(rd.starts[i]) + _VP_BAR <= upto:
+        hit = _vp_minute_exit(rd, pos.plan, i)
+        i += 1
+        if hit is not None:
+            pos.exit, pos.exit_ts, pos.reason = hit
+            break
+    return i
+
+
+def replay_rule(rd, rule, entry_start="09:30", entry_end="14:30", square_off="15:15", cooldown=1, max_entries=2):
+    """Trades of one rule over the replayed days, the way the strategy trades it: one position at a time,
+    `max_entries` a day, `cooldown` full candles after an exit. An entry at a 5-minute boundary fills at
+    that boundary's futures price. Scalp exits are checked on every 1-minute bar; the flow exit and the
+    square-off at the 5-minute boundaries. Futures points only (the option's own stop is not simulated)."""
+    trades = []
+    for d in rd.replay_days:
+        sts = rd.states.get(d) or []
+        if not sts:
+            continue
+        hi = int(np.nonzero(rd.days == d)[0][-1]) + 1
+        pos, entries, last_exit, i = None, 0, None, 0
+        for st in sts:
+            b, hhmm = st.ts, vp_hhmm(st.ts)
+            if pos is not None and pos.plan is not None:
+                i = _vp_scan(rd, pos, i, hi, b)
+                if pos.exit_ts:
+                    trades.append(pos)
+                    pos, last_exit = None, pos.exit_ts
             if pos is not None:
+                why = ""
                 if hhmm >= square_off:
                     why = "square-off"
-                elif flow_exit and vpin_flow_against(r, pos.direction, flow_min):
-                    why = "flow exit %+.2f" % r.flow
-                else:
-                    why = ""
+                elif rule.flow_exit and vpin_flow_against(st.r, pos.direction, rule.flow_min):
+                    why = "flow exit %+.2f" % st.r.flow
                 if why:
-                    pos.exit_ts, pos.exit, pos.reason = b, px, why
+                    pos.exit_ts, pos.exit, pos.reason = b, st.px, why
                     trades.append(pos)
                     pos, last_exit = None, b + 1          # the live exit lands just after the boundary
-            s = s5_vpin(r, cdf_min, flow_min)
-            if s.direction != 0 and entry_start <= hhmm <= entry_end:
-                moves = {}
-                for h in horizons:
-                    t = b + 60 * int(h)
-                    p = price_at(t, day) if t <= last_end else None
-                    moves[int(h)] = s.direction * (p - px) if p is not None else float("nan")
-                signals.append((b, s.direction, r.cdf, r.flow, moves))
-                if pos is None and entries < int(max_entries):
-                    ok = True
-                    if last_exit is not None:
-                        first_ok = (math.ceil(last_exit / 300.0 - 1e-9) + max(1, int(cooldown)) - 1) * 300
-                        ok = b - 300 >= first_ok
-                    if ok:
-                        pos = ReplayTrade(s.direction, b, px)
-                        entries += 1
-            b += 300
+            if pos is not None or not entry_start <= hhmm <= entry_end or entries >= int(max_entries):
+                continue
+            s = _vp_signal(st, rule)
+            if s.direction == 0 or any(a <= hhmm < z for a, z in rule.pause):
+                continue
+            if last_exit is not None:
+                first_ok = (math.ceil(last_exit / 300.0 - 1e-9) + max(1, int(cooldown)) - 1) * 300
+                if b - 300 < first_ok:
+                    continue
+            plan = None
+            if rule.scalp:
+                if rule.needs_atr and not st.atr > 0:
+                    continue
+                plan = scalp_plan(s.direction, st.px, st.atr, b, rule.target_atr, rule.stop_atr, rule.time_stop,
+                                  rule.breakeven_atr)
+            pos = ReplayTrade(s.direction, b, st.px, plan=plan)
+            entries += 1
+            i = int(np.searchsorted(rd.starts, b, side="left"))
         if pos is not None:
-            pos.exit_ts, pos.exit, pos.reason = last_end, float(closes[idx[-1]]), "end of data"
+            last_end = int(rd.starts[hi - 1]) + _VP_BAR
+            if pos.plan is not None:
+                _vp_scan(rd, pos, i, hi, last_end)
+            if not pos.exit_ts:
+                pos.exit_ts, pos.exit, pos.reason = last_end, float(rd.closes[hi - 1]), "end of data"
             trades.append(pos)
-    return trades, signals, replay_days
+    return trades
+
+
+def replay_signals(rd, rule, entry_start="09:30", entry_end="14:30", horizons=(15, 30, 60)):
+    """(ts, direction, cdf, flow, moves) for each S5 signal of the rule inside the entry window, whether or
+    not it was traded; `moves` = {minutes: futures change over that many minutes in the signal's direction,
+    NaN past the day's data}."""
+    out = []
+    for d in rd.replay_days:
+        idx = np.nonzero(rd.days == d)[0]
+        if not len(idx):
+            continue
+        lo = int(idx[0])
+        ends_d = rd.starts[lo:int(idx[-1]) + 1] + _VP_BAR
+        for st in rd.states.get(d) or []:
+            if not entry_start <= vp_hhmm(st.ts) <= entry_end:
+                continue
+            s = _vp_signal(st, rule)
+            if s.direction == 0:
+                continue
+            moves = {}
+            for h in horizons:
+                t = st.ts + 60 * int(h)
+                j = int(np.searchsorted(ends_d, t, side="right")) - 1 if t <= int(ends_d[-1]) else -1
+                moves[int(h)] = s.direction * (float(rd.closes[lo + j]) - st.px) if j >= 0 else float("nan")
+            out.append((st.ts, s.direction, st.r.cdf, st.r.flow, moves))
+    return out
+
+
+def replay_stats(trades, cost, replay_days):
+    """Net of `cost` points a trade: n, win rate, average win / loss, payoff ratio (RR), expectancy and its
+    standard error, total, and the totals of the first and second half of the replayed days."""
+    net = np.array([t.points - cost for t in trades], dtype=float)
+    nan = float("nan")
+    out = {"n": len(net), "win": nan, "avg_win": nan, "avg_loss": nan, "rr": nan, "exp": nan, "se": nan,
+           "total": 0.0, "half1": 0.0, "half2": 0.0}
+    if not len(net):
+        return out
+    w, lo = net[net > 0], net[net <= 0]
+    out["win"] = len(w) / float(len(net))
+    out["avg_win"] = float(w.mean()) if len(w) else nan
+    out["avg_loss"] = float(lo.mean()) if len(lo) else nan
+    if len(w) and len(lo) and out["avg_loss"] < 0:
+        out["rr"] = out["avg_win"] / -out["avg_loss"]
+    out["exp"] = float(net.mean())
+    out["se"] = float(net.std(ddof=1) / math.sqrt(len(net))) if len(net) > 1 else nan
+    out["total"] = float(net.sum())
+    split = replay_days[len(replay_days) // 2] if replay_days else None
+    for t, x in zip(trades, net):
+        first_half = split is not None and int(vp_days([t.entry_ts])[0]) < split
+        out["half1" if first_half else "half2"] += float(x)
+    return out
+
+
+def replay_grid_rules(base):
+    """`base` first, then variations that each change one setting of it (for the replay comparison)."""
+    rules, seen = [base], {base.key()}
+
+    def add(name, **kw):
+        r = replace(base, name=name, **kw)
+        if r.key() not in seen:
+            seen.add(r.key())
+            rules.append(r)
+
+    for cdf, flow in ((0.80, 0.15), (0.90, 0.25)):
+        add("VPIN pct>=%d flow>=%.2f" % (round(cdf * 100), flow), cdf_min=cdf, flow_min=flow)
+    add("VWAP filter %s" % ("off" if base.vwap_filter else "on"), vwap_filter=not base.vwap_filter)
+    if base.pause:
+        add("no entry pause", pause=())
+    else:
+        add("entry pause 11:30-13:15", pause=(("11:30", "13:15"),))
+    if base.target_atr > 0 or base.stop_atr > 0:
+        for t in (1.0, 1.5, 2.0):
+            add("target %.1f ATR" % t, target_atr=t)
+        for s in (0.75, 1.0, 1.5):
+            add("stop %s ATR" % ("%.2f" % s).rstrip("0").rstrip("."), stop_atr=s)
+        for m in (0, 10, 20, 30):
+            add("time stop %d min" % m if m else "no time stop", time_stop=m)
+        add("no breakeven" if base.breakeven_atr > 0 else "breakeven at 1.0 ATR",
+            breakeven_atr=0.0 if base.breakeven_atr > 0 else 1.0)
+        add("S5 exits only (no target/stop/time)", target_atr=0.0, stop_atr=0.0, time_stop=0, breakeven_atr=0.0)
+    else:
+        add("scalp: target 1.0 / stop 1.0 ATR, 20 min", target_atr=1.0, stop_atr=1.0, time_stop=20)
+        add("scalp: target 1.5 / stop 1.0 ATR, 20 min", target_atr=1.5, stop_atr=1.0, time_stop=20)
+        add("scalp: target 2.0 / stop 1.0 ATR, 30 min", target_atr=2.0, stop_atr=1.0, time_stop=30)
+    add("flow exit %s" % ("off" if base.flow_exit else "on"), flow_exit=not base.flow_exit)
+    return rules
+
+
+def vpin_replay(df, sessions, entry_start="09:30", entry_end="14:30", square_off="15:15", cooldown=1,
+                max_entries=2, flow_exit=True, cdf_min=0.80, flow_min=0.15, horizons=(15, 30, 60), rule=None,
+                atr_period=14, **vpin_kw):
+    """Replay S5 over the last `sessions` sessions of 1-minute futures bars (see replay_rule), with the
+    given thresholds and flow exit, or with `rule`. Returns (trades, signals, replayed IST day numbers)."""
+    rd = vpin_states(df, sessions, atr_period, **vpin_kw)
+    if rule is None:
+        rule = ReplayRule("S5", cdf_min, flow_min, flow_exit=flow_exit)
+    return (replay_rule(rd, rule, entry_start, entry_end, square_off, cooldown, max_entries),
+            replay_signals(rd, rule, entry_start, entry_end, horizons), rd.replay_days)
 
 
 # =============================================================================
@@ -3233,6 +3647,7 @@ class Position:
     last_poll_ts: float = 0.0
     triggered_ts: float = 0.0
     adopted: bool = False
+    scalp: object = None              # risk.ScalpPlan when SCALP_MODE is on (futures target / stop / time stop)
 
     @property
     def side(self):
@@ -3725,6 +4140,8 @@ import requests
 log = logging.getLogger("nbcb")
 FALSE_WORDS = {"false", "0", "no", "off", "disable", "disabled", "stop", "n"}
 TRUE_WORDS = {"true", "1", "yes", "on", "enable", "enabled", "y"}
+EXIT_KINDS = ("scalp target", "scalp stop", "breakeven stop", "time stop", "flow exit", "signal exit", "stop-loss hit",
+              "EOD square-off", "daily loss cap", "kill switch")
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -3804,6 +4221,7 @@ class UState:
                                                   "kronos_run": 0, "kronos_pass": 0, "entries": 0})
     min_store: object = None          # 1-minute futures bars (VPIN)
     vpin: object = None               # last VpinResult
+    atr: float = float("nan")         # ATR of 5-minute futures candles at the last candle (scalp exits)
 
 
 @dataclass
@@ -3819,6 +4237,7 @@ class CandleEval:
     skip: str = ""
     data_ok: bool = True
     s5: object = None
+    atr: float = float("nan")
 
 
 # ----------------------------------------------------------------------------- strategy
@@ -3846,6 +4265,8 @@ class Strategy:
             raise ValueError("SIGNALS must be a non-empty subset of S1, S2, S3, S4, S5 (got %r)" % (cfg.SIGNALS,))
         self.use_kronos = "S4" in self.signals
         self.use_vpin = "S5" in self.signals
+        self.scalp = bool(cfg.SCALP_MODE)
+        self.pauses = pause_windows(cfg.ENTRY_PAUSE)          # ValueError on a malformed ENTRY_PAUSE
         self.om = None
         self.u = {}
         self.position = None
@@ -3883,14 +4304,18 @@ class Strategy:
                  "set" if self.kill_url else "unset", {None: "unset", True: "true", False: "false"}[
                      as_bool(c.DRY_RUN_VAR)], "set" if self.client_id else "MISSING",
                  "set" if self.token else "MISSING")
-        log.info("Limits: loss cap Rs %.0f, max %d entries/day, %d open, entries %s-%s, square-off %s",
+        log.info("Limits: loss cap Rs %.0f, max %d entries/day, %d open, entries %s-%s%s, square-off %s",
                  c.DAILY_LOSS_CAP, c.MAX_ENTRIES_PER_DAY, c.MAX_OPEN_POSITIONS, c.ENTRY_START, c.ENTRY_END,
-                 c.SQUARE_OFF_TIME)
+                 self._pause_text(), c.SQUARE_OFF_TIME)
         if self.use_vpin:
             log.info("VPIN: %d buckets/day, window %d buckets; trade when VPIN pct >= %.0f and net flow of the last "
-                     "%d buckets >= %.2f either way; flow exit %s", c.VPIN_BUCKETS_PER_DAY, c.VPIN_WINDOW_BUCKETS,
+                     "%d buckets >= %.2f either way%s; flow exit %s", c.VPIN_BUCKETS_PER_DAY, c.VPIN_WINDOW_BUCKETS,
                      c.VPIN_CDF_MIN * 100, c.VPIN_FLOW_BUCKETS, c.VPIN_FLOW_MIN,
+                     ", CE only above the futures VWAP and PE only below" if c.VPIN_VWAP_FILTER else "",
                      "on" if c.VPIN_EXIT_ON_FLOW_FLIP else "off")
+        if self.scalp:
+            log.info("Scalp exits: %s; the option's exchange stop (%.0f%% of premium) stays as the backstop",
+                     self._scalp_text(), c.SL_PCT)
         if not self.cal.is_trading_day(self.today):
             log.info("Market closed today (weekend/NSE holiday). Nothing to do.")
             return False
@@ -3940,6 +4365,22 @@ class Strategy:
             log.info("Broker P&L-exit backstop at -%s: %s", c.DAILY_LOSS_CAP, r.short())
         self.start_feeds()
         return True
+
+    def _pause_text(self):
+        return " (paused %s)" % ", ".join("%s-%s" % w for w in self.pauses) if self.pauses else ""
+
+    def _scalp_text(self):
+        c = self.cfg
+
+        def atr(x):
+            return ("%.2f" % float(x)).rstrip("0").rstrip(".") + " ATR" if x and float(x) > 0 else "off"
+        rr = ""
+        if c.SCALP_TARGET_ATR and c.SCALP_STOP_ATR and float(c.SCALP_STOP_ATR) > 0:
+            rr = " (reward : risk %.2g : 1)" % (float(c.SCALP_TARGET_ATR) / float(c.SCALP_STOP_ATR))
+        return ("futures target %s, stop %s%s, time stop %s, breakeven %s | ATR(%d) of 5-minute futures candles"
+                % (atr(c.SCALP_TARGET_ATR), atr(c.SCALP_STOP_ATR), rr,
+                   "%g min" % float(c.SCALP_TIME_STOP_MINUTES) if float(c.SCALP_TIME_STOP_MINUTES) > 0 else "off",
+                   atr(c.SCALP_BREAKEVEN_ATR), int(c.SCALP_ATR_PERIOD)))
 
     @staticmethod
     def _available(funds):
@@ -4002,18 +4443,30 @@ class Strategy:
                             c.VPIN_CDF_BUCKETS, c.VPIN_FLOW_BUCKETS, c.VPIN_MIN_HISTORY_BUCKETS)
 
     # ------------------------------------------------------------------ VPIN replay
+    def replay_rule_from_config(self):
+        """The trading rule the replay applies: these settings (S5 thresholds, VWAP filter, pause, scalp exits)."""
+        c = self.cfg
+        on = self.scalp
+        return ReplayRule("your settings", float(c.VPIN_CDF_MIN), float(c.VPIN_FLOW_MIN), bool(c.VPIN_VWAP_FILTER),
+                          tuple(self.pauses), float(c.SCALP_TARGET_ATR) if on else 0.0,
+                          float(c.SCALP_STOP_ATR) if on else 0.0, float(c.SCALP_TIME_STOP_MINUTES) if on else 0,
+                          float(c.SCALP_BREAKEVEN_ATR) if on else 0.0, bool(c.VPIN_EXIT_ON_FLOW_FLIP))
+
     def replay_vpin(self):
-        """VPIN_REPLAY_DAYS > 0: replay S5 over recent sessions of Dhan's 1-minute futures history (no feed,
-        no orders), log each trade and a summary in futures points, then stop."""
+        """VPIN_REPLAY_DAYS > 0: replay S5 with these settings over recent sessions of Dhan's 1-minute futures
+        history (no feed, no orders), log each trade, a summary and a table of variations, then stop."""
         c = self.cfg
         n = max(1, min(45, int(c.VPIN_REPLAY_DAYS)))
+        base = self.replay_rule_from_config()
         log.info("=" * 78)
         log.info("%s | VPIN REPLAY of the last %d sessions | %s | no orders, no live feed", c.STRATEGY_NAME, n,
                  self.today)
-        log.info("Rules: entries %s-%s, max %d a day, %d candle cooldown, VPIN pct >= %.0f and net flow of the "
-                 "last %d buckets >= %.2f, flow exit %s, square-off %s", c.ENTRY_START, c.ENTRY_END,
-                 c.MAX_ENTRIES_PER_DAY, c.COOLDOWN_CANDLES_AFTER_EXIT, c.VPIN_CDF_MIN * 100, c.VPIN_FLOW_BUCKETS,
-                 c.VPIN_FLOW_MIN, "on" if c.VPIN_EXIT_ON_FLOW_FLIP else "off", c.SQUARE_OFF_TIME)
+        log.info("Rules: entries %s-%s%s, max %d a day, %d candle cooldown, VPIN pct >= %.0f and net flow of the "
+                 "last %d buckets >= %.2f%s, flow exit %s, %s, square-off %s", c.ENTRY_START, c.ENTRY_END,
+                 self._pause_text(), c.MAX_ENTRIES_PER_DAY, c.COOLDOWN_CANDLES_AFTER_EXIT, c.VPIN_CDF_MIN * 100,
+                 c.VPIN_FLOW_BUCKETS, c.VPIN_FLOW_MIN, ", VWAP filter" if base.vwap_filter else "",
+                 "on" if c.VPIN_EXIT_ON_FLOW_FLIP else "off",
+                 "scalp exits: " + self._scalp_text() if self.scalp else "no scalp exits", c.SQUARE_OFF_TIME)
         if not self.client_id or not self.token:
             log.critical("CLIENT_ID / ACCESS_TOKEN not available. Stopping.")
             return False
@@ -4024,6 +4477,7 @@ class Strategy:
         kw = dict(buckets_per_day=c.VPIN_BUCKETS_PER_DAY, window=c.VPIN_WINDOW_BUCKETS, adv_days=c.VPIN_ADV_DAYS,
                   sigma_bars=c.VPIN_SIGMA_BARS, cdf_buckets=c.VPIN_CDF_BUCKETS, flow_buckets=c.VPIN_FLOW_BUCKETS,
                   min_history=c.VPIN_MIN_HISTORY_BUCKETS)
+        session = (c.ENTRY_START, c.ENTRY_END, c.SQUARE_OFF_TIME, c.COOLDOWN_CANDLES_AFTER_EXIT, c.MAX_ENTRIES_PER_DAY)
         charges = ChargeModel(c)
         for name in c.UNDERLYINGS:
             fut = self.master.futures(name, self.today, c.FUT_ROLL_ON_EXPIRY_DAY)
@@ -4033,29 +4487,32 @@ class Strategy:
                 log.error("REPLAY %s: no 1-minute futures history (%s)", name, r.short() if r is not None else "-")
                 continue
             t0 = time.time()
-            trades, sigs, days = vpin_replay(df, n, c.ENTRY_START, c.ENTRY_END, c.SQUARE_OFF_TIME,
-                                             c.COOLDOWN_CANDLES_AFTER_EXIT, c.MAX_ENTRIES_PER_DAY,
-                                             c.VPIN_EXIT_ON_FLOW_FLIP, c.VPIN_CDF_MIN, c.VPIN_FLOW_MIN, **kw)
+            rd = vpin_states(df, n, int(c.SCALP_ATR_PERIOD), **kw)
+            trades = replay_rule(rd, base, *session)
+            sigs = replay_signals(rd, base, c.ENTRY_START, c.ENTRY_END)
+            days = rd.replay_days
             label = [ist_from_epoch(d * 86400).strftime("%Y-%m-%d") for d in days]
             log.info("REPLAY %s %s: %d one-minute bars, sessions %s .. %s (%d), computed in %.1fs", name, fut.symbol,
                      len(df), label[0] if label else "-", label[-1] if label else "-", len(days), time.time() - t0)
             at_entry = {sg[0]: sg for sg in sigs}
             for t in trades:
                 sg = at_entry.get(t.entry_ts)
-                log.info("REPLAY %s %s %s in %s @ %.2f -> out %s @ %.2f (%s) | %+.1f pts | at entry VPIN pct %s flow %s",
+                log.info("REPLAY %s %s %s in %s @ %.2f -> out %s @ %.2f (%s) | %+.1f pts | at entry VPIN pct %s flow %s%s",
                          name, ist_from_epoch(t.entry_ts).strftime("%Y-%m-%d"), "CE" if t.direction > 0 else "PE",
                          vp_hhmm(t.entry_ts), t.entry, vp_hhmm(t.exit_ts), t.exit, t.reason, t.points,
-                         fmt(sg[2] * 100, 0) if sg else "-", fmt(sg[3]) if sg else "-")
+                         fmt(sg[2] * 100, 0) if sg else "-", fmt(sg[3]) if sg else "-",
+                         " ATR %.2f" % t.plan.atr if t.plan is not None and math.isfinite(t.plan.atr) else "")
+            lot = fut.lot_size
+            per = charges.round_trip(100.0 * lot, 100.0 * lot)
             pts = [t.points for t in trades]
             if pts:
                 won = sum(1 for x in pts if x > 0)
-                gross = 0.5 * sum(pts) * fut.lot_size
-                per = charges.round_trip(100.0 * fut.lot_size, 100.0 * fut.lot_size)
+                gross = 0.5 * sum(pts) * lot
                 log.info("REPLAY %s result: %d trade%s, %d won (%.0f%%), net %+.1f futures pts (avg %+.1f, best %+.1f, "
                          "worst %+.1f)", name, len(pts), "" if len(pts) == 1 else "s", won, 100.0 * won / len(pts),
                          sum(pts), sum(pts) / len(pts), max(pts), min(pts))
                 log.info("REPLAY %s rough option P&L: %+.1f pts x 0.5 delta x %d qty = Rs %+.0f before option decay, "
-                         "less est. charges Rs %.0f (Rs %.0f a trade) = Rs %+.0f", name, sum(pts), fut.lot_size, gross,
+                         "less est. charges Rs %.0f (Rs %.0f a trade) = Rs %+.0f", name, sum(pts), lot, gross,
                          per * len(pts), per, gross - per * len(pts))
             else:
                 log.info("REPLAY %s result: no trades", name)
@@ -4068,9 +4525,41 @@ class Strategy:
             log.info("REPLAY %s signals: %d in the entry window (CE %d / PE %d)%s", name, len(sigs),
                      sum(1 for sg in sigs if sg[1] > 0), sum(1 for sg in sigs if sg[1] < 0),
                      "; futures move in the signal's direction after " + ", ".join(parts) if parts else "")
-        log.info("REPLAY done. Futures points only: the option stop, breakeven and trailing are not simulated. "
+            self.replay_grid(name, rd, base, trades, session, per, lot, float(df["close"].iloc[-1]))
+        log.info("REPLAY done. Futures points only: the option's own stop, breakeven and trailing are not simulated. "
                  "Set VPIN_REPLAY_DAYS = 0 to trade.")
         return True
+
+    def replay_grid(self, name, rd, base, base_trades, session, charges_per_trade, lot, price):
+        """One table row per variation of the settings (each changes one thing), net of an estimated cost."""
+        slip = 0.00004 * price                       # ~1 NIFTY point of spread + delay per round trip
+        cost = charges_per_trade / (0.5 * lot) + slip
+        days = rd.replay_days
+        log.info("GRID %s: %d sessions; net of %.1f futures pts a trade (charges Rs %.0f / (0.5 delta x %d qty) = %.1f, "
+                 "+ %.1f slippage); each row changes one setting from yours", name, len(days), cost, charges_per_trade,
+                 lot, cost - slip, slip)
+
+        def sg(x, nd=1):
+            return "-" if x is None or not math.isfinite(x) else ("%+." + str(nd) + "f") % x
+
+        rows = [(rule, replay_stats(base_trades if rule is base else replay_rule(rd, rule, *session), cost, days))
+                for rule in replay_grid_rules(base)]
+        if not any(st["n"] for _, st in rows):
+            log.info("GRID %s: no trades under any of the %d variations", name, len(rows))
+            return
+        log.info("GRID %s | %-38s | trades | win%% | avg win | avg loss |  RR  | net/trade (SE) | net pts | 1st half | "
+                 "2nd half", name, "rule")
+        mine = rows[0][1]
+        for rule, st in rows:
+            log.info("GRID %s | %-38s | %6d | %4s | %7s | %8s | %4s | %14s | %7s | %8s | %8s", name, rule.name, st["n"],
+                     "-" if not st["n"] else "%.0f" % (100.0 * st["win"]), sg(st["avg_win"]), sg(st["avg_loss"]),
+                     "-" if not math.isfinite(st["rr"]) else "%.2f" % st["rr"],
+                     "%s (%s)" % (sg(st["exp"]), "-" if not math.isfinite(st["se"]) else "%.1f" % st["se"]),
+                     sg(st["total"]), sg(st["half1"]), sg(st["half2"]))
+        if mine["n"]:
+            log.info("GRID %s: your settings = %+.1f pts = about Rs %+.0f over %d sessions after costs (0.5 delta x %d "
+                     "qty), before option decay. A row is only better if it wins in both halves and by more than a "
+                     "few SE.", name, mine["total"], mine["total"] * 0.5 * lot, len(days), lot)
 
     def load_expiries(self):
         for us in self.u.values():
@@ -4429,6 +4918,10 @@ class Strategy:
         if self.use_vpin:
             us.vpin = self.vpin_now(us, start + 300)
             ev.s5 = s5_vpin(us.vpin, c.VPIN_CDF_MIN, c.VPIN_FLOW_MIN)
+            if c.VPIN_VWAP_FILTER:
+                ev.s5 = s5_vwap_filter(ev.s5, float(fclose[-1]), vwap)
+        if self.scalp:
+            us.atr = ev.atr = self._atr(us)
         for key, sig in (("s1", ev.s1), ("s2", ev.s2), ("s3", ev.s3), ("s5", ev.s5)):
             if sig.direction > 0:
                 us.counts[key + "+"] += 1
@@ -4445,6 +4938,15 @@ class Strategy:
         if ev.aligned:
             us.counts["aligned"] += 1
         return ev
+
+    def _atr(self, us):
+        """ATR(SCALP_ATR_PERIOD) of the futures' 5-minute candles, the last one included."""
+        df = us.fut_store.df
+        if df is None or not len(df):
+            return float("nan")
+        a = candle_atr(df.index.to_numpy(dtype=np.int64), df["high"].to_numpy(dtype=float),
+                         df["low"].to_numpy(dtype=float), df["close"].to_numpy(dtype=float), self.cfg.SCALP_ATR_PERIOD)
+        return float(a[-1]) if len(a) else float("nan")
 
     @staticmethod
     def _vpin_pct(ev):
@@ -4499,6 +5001,8 @@ class Strategy:
             vp = " | VPIN=%s pct=%s flow=%s S5=%+d(%s)" % (
                 fmt(v.get("vpin"), 3), fmt(cdf * 100 if cdf is not None else None, 0), fmt(v.get("flow")),
                 ev.s5.direction, ev.s5.reason)
+        if self.scalp:
+            vp += " | ATR=%s" % fmt(ev.atr)
         log.info("CANDLE %s %-9s | OI=%s OI_EMA=%s S1=%+d(%s) | close=%s EMA9=%s S2=%+d(%s) | delta=%s vol=%s "
                  "imb=%s[%s] VWAP=%s fut=%s S3=%+d(%s)%s | KRONOS votes=%s median=%s%% (%ss) | DECISION=%s | skip=%s",
                  bt.strftime("%H:%M"), ev.name, fmt(s1.get("oi"), 0), fmt(s1.get("oi_ema"), 0), ev.s1.direction,
@@ -4513,6 +5017,8 @@ class Strategy:
         c = self.cfg
         us = self.u[ev.name]
         side = "CE" if ev.direction > 0 else "PE"
+        if self.scalp and not us.atr > 0:
+            return False, "scalp: no ATR(%d) of the futures candles" % int(c.SCALP_ATR_PERIOD)
         if us.expiry is None:
             self.load_expiries()
             if us.expiry is None:
@@ -4591,6 +5097,9 @@ class Strategy:
             return False, "stop %s" % res
         log.info("POSITION OPEN #%d %s %s qty=%d entry=%.2f SL=%.2f (limit %.2f) %s", pos.no, ev.name,
                  contract.symbol, pos.qty, pos.entry_price, pos.sl_trigger, pos.sl_limit, snote)
+        if self.scalp and not self.scalp_start(pos, us):
+            log.warning("SCALP #%d: no fresh futures price yet; the levels are set as soon as one arrives (the "
+                        "exchange stop protects the position meanwhile)", pos.no)
         return True, "filled @ %.2f" % pos.entry_price
 
     # ------------------------------------------------------------- management
@@ -4640,6 +5149,11 @@ class Strategy:
         if now >= self.t(c.SQUARE_OFF_TIME):
             self.close_position("EOD square-off %s" % c.SQUARE_OFF_TIME)
             return
+        if self.scalp:
+            why = self.scalp_check(pos, ts)
+            if why:
+                self.close_position(why)
+                return
         if ltp:
             mtm = (ltp - pos.entry_price) * pos.qty
             if self.risk.loss_cap_hit(mtm, self.charges.order("SELL", ltp * pos.qty)):
@@ -4663,6 +5177,56 @@ class Strategy:
             if net is not None and net <= 0 and self.position is pos:
                 st = self.om.poll_stop(pos)
                 self.on_closed(pos, "stop-loss hit" if st == "STOPPED" else "position closed outside the strategy")
+
+    # ------------------------------------------------------------ scalp exits
+    def scalp_start(self, pos, us):
+        """Set the trade's futures target / stop / time stop (SCALP_MODE) from a fresh futures price.
+        Returns False (manage_position retries) while there is no fresh price or no ATR."""
+        c = self.cfg
+        q = self.live.quote(us.fut.security_id)
+        if q is None or not q[0] or q[3] > 5:
+            return False
+        atr = us.atr if us.atr > 0 else self._atr(us)
+        if not atr > 0:
+            return False
+        pos.scalp = p = scalp_plan(pos.direction, q[0], atr, pos.entry_ts, c.SCALP_TARGET_ATR, c.SCALP_STOP_ATR,
+                                   c.SCALP_TIME_STOP_MINUTES, c.SCALP_BREAKEVEN_ATR)
+        log.info("SCALP PLAN #%d %s %s: futures %.2f, ATR(%d) %.2f -> target %s, stop %s, time stop %s%s%s", pos.no,
+                 us.name, pos.side, p.entry, int(c.SCALP_ATR_PERIOD), atr, fmt(p.target), fmt(p.stop),
+                 ist_from_epoch(p.deadline).strftime("%H:%M:%S") if p.deadline else "off",
+                 ", breakeven at %.2f" % p.be_trigger if math.isfinite(p.be_trigger) else "",
+                 " (adopted after a restart: levels from the futures price now)" if pos.adopted else "")
+        return True
+
+    def scalp_check(self, pos, ts):
+        """Exit reason from the scalp plan ('' = hold), on every loop pass, with the futures LTP."""
+        c = self.cfg
+        us = self.u.get(pos.underlying)
+        if us is None:
+            return ""
+        if pos.scalp is None and not self.scalp_start(pos, us):
+            mins = float(c.SCALP_TIME_STOP_MINUTES)
+            if mins > 0 and ts >= pos.entry_ts + 60.0 * mins:
+                return "time stop: %g min (no futures price for the scalp levels)" % mins
+            return ""
+        p = pos.scalp
+        q = self.live.quote(us.fut.security_id)
+        px = float(q[0]) if q is not None and q[0] and q[3] <= 5 else float("nan")
+        be_before = p.be_done
+        kind, level = scalp_exit(p, px, ts)
+        if p.be_done and not be_before:
+            log.info("SCALP #%d breakeven: %s futures %.2f reached %.2f -> futures stop moved to the entry %.2f",
+                     pos.no, us.name, px, p.be_trigger, p.stop)
+        moved = "%+.1f pts" % (p.direction * (px - p.entry)) if math.isfinite(px) else "price stale"
+        if kind == "target":
+            return "scalp target: %s futures %.2f reached %.2f (%s)" % (us.name, px, level, moved)
+        if kind == "stop" and p.be_done:
+            return "breakeven stop: %s futures %.2f back at the entry %.2f" % (us.name, px, level)
+        if kind == "stop":
+            return "scalp stop: %s futures %.2f crossed %.2f (%s)" % (us.name, px, level, moved)
+        if kind == "time":
+            return "time stop: %g min (%s futures %s)" % (float(c.SCALP_TIME_STOP_MINUTES), us.name, moved)
+        return ""
 
     def close_position(self, reason):
         pos = self.position
@@ -4779,6 +5343,17 @@ class Strategy:
                      t.exit_price, t.gross, t.charges, t.net, t.exit_reason)
         log.info("Entries %d | realised gross %+.2f | est. charges %.2f | net %+.2f | halted: %s",
                  rk.entries, rk.realized_gross, rk.charges, rk.realized_net(), rk.halt_reason or "no")
+        if rk.trades:
+            kinds = {}
+            for t in rk.trades:
+                k = next((x for x in EXIT_KINDS if t.exit_reason.startswith(x)), "other")
+                kinds[k] = kinds.get(k, 0) + 1
+            won = [t for t in rk.trades if t.net > 0]
+            lost = [t for t in rk.trades if t.net <= 0]
+            log.info("Exits: %s | won %d of %d after charges (avg win %s, avg loss %s)",
+                     ", ".join("%s %d" % (k, kinds[k]) for k in EXIT_KINDS + ("other",) if k in kinds), len(won),
+                     len(rk.trades), fmt(sum(t.net for t in won) / len(won)) if won else "-",
+                     fmt(sum(t.net for t in lost) / len(lost)) if lost else "-")
         for us in self.u.values():
             k = us.counts
             log.info("Signals %-9s candles=%d S1 +%d/-%d S2 +%d/-%d S3 +%d/-%d%s aligned=%d kronos run=%d pass=%d "

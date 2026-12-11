@@ -135,12 +135,49 @@ def test_vpin_replay_mode_reports_and_never_trades(offline, capsys):
         cal, today, 20, 26000.0, 0.0, 2000.0, today_until="10:30", today_step=-4.0, today_vol=3000.0)
     offline["hist1"][m.futures("BANKNIFTY", today).security_id] = make_minute_history(
         cal, today, 20, 59000.0, 0.0, 2000.0, today_until="15:10", today_vol=2000.0)
-    out = run_and_capture(capsys, SIGNALS=["S5"], VPIN_REPLAY_DAYS=3)
+    out = run_and_capture(capsys, SIGNALS=["S5"], VPIN_REPLAY_DAYS=3, SCALP_MODE=False, VPIN_VWAP_FILTER=False,
+                          ENTRY_PAUSE="", MAX_ENTRIES_PER_DAY=2)          # plain S5, whatever the build's defaults
     assert "VPIN REPLAY of the last 3 sessions" in out
     assert "REPLAY NIFTY 2026-12-07 PE in 09:40 @" in out and "(end of data)" in out
     assert "REPLAY NIFTY result: 1 trade, 1 won (100%)" in out and "REPLAY NIFTY rough option P&L" in out
     assert "REPLAY BANKNIFTY result: no trades" in out
     assert "REPLAY done." in out and "warm-up" not in out and "EOD SUMMARY" not in out
+    assert "GRID NIFTY | your settings " in out and "GRID NIFTY | scalp: target 1.5 / stop 1.0 ATR, 20 min" in out
     calls = offline["dhan"].calls
     assert {c[0] for c in calls} <= {"intraday_minute_data", "get_fund_limits"}
     assert all(kw["interval"] == 1 for name, kw in calls if name == "intraday_minute_data")
+
+
+def test_vpin_scalp_replay_grid(offline, capsys):
+    m, cal, today = offline["master"], offline["cal"], offline["today"]
+    offline["hist1"][m.futures("NIFTY", today).security_id] = make_minute_history(
+        cal, today, 20, 26000.0, 0.0, 2000.0, today_until="10:30", today_step=-4.0, today_vol=3000.0)
+    offline["hist1"][m.futures("BANKNIFTY", today).security_id] = make_minute_history(
+        cal, today, 20, 59000.0, 0.0, 2000.0, today_until="15:10", today_vol=2000.0)
+    out = run_and_capture(capsys, SIGNALS=["S5"], VPIN_REPLAY_DAYS=3, SCALP_MODE=True, VPIN_VWAP_FILTER=True,
+                          ENTRY_PAUSE="11:30-13:15", MAX_ENTRIES_PER_DAY=3)
+    assert "Rules: entries 09:30-14:30 (paused 11:30-13:15), max 3 a day" in out and ", VWAP filter," in out
+    assert ("scalp exits: futures target 1.5 ATR, stop 1 ATR (reward : risk 1.5 : 1), time stop 20 min, breakeven off"
+            in out)
+    lines = [ln for ln in out.splitlines() if "REPLAY NIFTY 2026-12-07 PE in" in ln]
+    assert len(lines) == 3 and all("(target)" in ln and " ATR " in ln for ln in lines)   # the sell-off keeps going
+    assert "REPLAY NIFTY result: 3 trades, 3 won (100%)" in out
+    assert "GRID NIFTY: 3 sessions; net of 3.0 futures pts a trade (charges Rs 63" in out
+    assert "GRID NIFTY | your settings                          |      3 |  100 |" in out
+    for row in ("target 1.0 ATR", "stop 0.75 ATR", "no time stop", "breakeven at 1.0 ATR", "VWAP filter off",
+                "no entry pause", "S5 exits only (no target/stop/time)", "flow exit off"):
+        assert "GRID NIFTY | " + row in out
+    assert "GRID NIFTY: your settings = +36.6 pts" in out
+    assert "GRID BANKNIFTY: no trades under any of the 14 variations" in out
+    assert {c[0] for c in offline["dhan"].calls} <= {"intraday_minute_data", "get_fund_limits"}
+
+
+def test_run_scalp_settings_are_logged_at_start(offline, capsys):
+    out = run_and_capture(capsys, SIGNALS=["S5"], EMA_EXIT_MODE="off", SCALP_MODE=True, VPIN_VWAP_FILTER=True,
+                          ENTRY_PAUSE="11:30-13:15")
+    assert "entries 09:30-14:30 (paused 11:30-13:15), square-off 15:15" in out
+    assert "either way, CE only above the futures VWAP and PE only below; flow exit on" in out
+    assert ("Scalp exits: futures target 1.5 ATR, stop 1 ATR (reward : risk 1.5 : 1), time stop 20 min, breakeven "
+            "off | ATR(14) of 5-minute futures candles; the option's exchange stop (25% of premium) stays as the "
+            "backstop") in out
+    assert "EOD SUMMARY 2026-12-07 (LIVE)" in out and "Strategy process finished." in out
