@@ -173,7 +173,7 @@ nb_confluence_buyer_v1/
 │   ├── download_weights.py   downloads the pinned weights into ./weights
 │   ├── run_local.py          runs the strategy on your own machine
 │   └── weights_local.py      local-only reader: ./weights first, Hugging Face second
-├── tests/               pytest suite with an offline fake of the Dhan API (161 tests)
+├── tests/               pytest suite with an offline fake of the Dhan API (166 tests)
 └── README.md
 ```
 
@@ -497,6 +497,10 @@ Scalp mode keeps S5's entry and adds three exits, measured on the **futures pric
 
 The option's exchange stop (25% of premium), breakeven and trail keep running underneath as the backstop.
 
+**The backstop when the loss budget is tight.** Normally a trade is skipped when the daily loss budget only allows an exchange stop tighter than `SL_MIN_PCT` (10%) of premium. That rule protects the plain strategy, where the exchange stop is the real exit. In scalp mode the real exit is the futures stop, which is expected to cost about `option delta × SCALP_STOP_ATR × ATR` of premium. Delta comes from the option chain's greeks; without them it is taken as 0.5 for ATM. So scalp mode still takes the trade when the tighter exchange stop sits beyond that move times `SCALP_BACKSTOP_BUFFER` (1.25).
+
+This matters most for BANKNIFTY. Its monthly ATM premium is about ₹700–1,100 on a 30 lot, so with a ₹2,000 cap the budget stop is only about 6% of premium, and every signal used to be skipped. For example, on 11 Dec at 14:10: premium about ₹1,115, ATR 85, so the budget stop was 62.45 points. The scalp stop's expected move was 0.5 × 85 × 1.25 ≈ 53 points, so the trade is now taken. Set `SCALP_BACKSTOP_BUFFER = 0` to keep the plain 10% rule.
+
 #### Win rate, reward : risk and costs
 
 - A tighter target wins more often but pays less per win; a wider one pays more but wins less.
@@ -741,6 +745,7 @@ All settings are flat assignments in the CONFIG block at the top of `main.py`, s
 | | `SCALP_TARGET_ATR` / `SCALP_STOP_ATR` | `1.5` / `1.0` | Target and stop distance from the futures entry price, in ATR |
 | | `SCALP_TIME_STOP_MINUTES` | `20` | Exit after this many minutes whatever the price; `0` = off |
 | | `SCALP_BREAKEVEN_ATR` | `0.0` | Above 0: move the futures stop to the entry after this much profit, in ATR |
+| | `SCALP_BACKSTOP_BUFFER` | `1.25` | Scalp mode: accept an exchange stop tighter than `SL_MIN_PCT` when it is still this many times wider than the futures stop's expected premium move (delta × stop ATR × ATR). 0 = off |
 | Risk | `MAX_OPEN_POSITIONS` / `MAX_ENTRIES_PER_DAY` | `1` / `2` | |
 | | `COOLDOWN_CANDLES_AFTER_EXIT` | `1` | Full candles to wait after an exit |
 | | `DAILY_LOSS_CAP` | `2000.0` | ₹; realised + open MTM + charges |
@@ -810,7 +815,7 @@ With scalp mode (`nb_vpin_scalp.py`), the start-up lines show the rules, and eac
 ```
 Limits: loss cap Rs 2000, max 3 entries/day, 1 open, entries 09:30-14:30 (paused 11:30-13:15), square-off 15:15
 VPIN: 50 buckets/day, window 25 buckets; trade when VPIN pct >= 80 and net flow of the last 5 buckets >= 0.15 either way, CE only above the futures VWAP and PE only below; flow exit on
-Scalp exits: futures target 1.5 ATR, stop 1 ATR (reward : risk 1.5 : 1), time stop 20 min, breakeven off | ATR(14) of 5-minute futures candles; the option's exchange stop (25% of premium) stays as the backstop
+Scalp exits: futures target 1.5 ATR, stop 1 ATR (reward : risk 1.5 : 1), time stop 20 min, breakeven off | ATR(14) of 5-minute futures candles; the option's exchange stop (25% of premium) stays as the backstop (tighter when the loss budget needs it, down to 1.25 x the futures stop's expected premium move)
 ...
 POSITION OPEN #1 NIFTY NIFTY-Dec2026-26000-PE qty=65 entry=100.00 SL=75.00 (limit 71.25) SL 75.00 (25%, dist 25.00 = 25.0%)
 SCALP PLAN #1 NIFTY PE: futures 26086.85, ATR(14) 6.14 -> target 26077.64, stop 26092.99, time stop 10:25:01

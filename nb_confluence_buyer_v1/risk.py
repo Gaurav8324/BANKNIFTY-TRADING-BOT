@@ -3,7 +3,10 @@ risk.py - daily limits, loss cap, charge estimates and stop-loss arithmetic.
 
 Stop rules (all prices are option premiums):
   initial SL distance = min(SL_PCT% of entry, remaining daily loss budget / qty);
-                        skip the trade if that is tighter than SL_MIN_PCT% of entry.
+                        skip the trade if that is tighter than SL_MIN_PCT% of entry. In scalp mode
+                        the futures stop is the real exit, so a tighter exchange stop is still accepted
+                        when it is wider than the premium the futures stop is expected to cost
+                        (min_dist: delta x SCALP_STOP_ATR x ATR x SCALP_BACKSTOP_BUFFER).
   at +BREAKEVEN_TRIGGER_PCT%: SL -> entry (only ever moves up).
   above +TRAIL_START_PCT%: SL = highest premium seen * (1 - TRAIL_GAP_PCT%),
                         modified only when it rises by >= TRAIL_STEP_PCT% of entry.
@@ -139,21 +142,32 @@ class DayRisk:
         return ""
 
     # --------------------------------------------------------------- stops
-    def initial_stop(self, entry, qty, tick, est_round_trip_charges=0.0):
-        """Returns (trigger, distance, note) or (None, distance, reason-to-skip)."""
+    def initial_stop(self, entry, qty, tick, est_round_trip_charges=0.0, min_dist=None):
+        """Returns (trigger, distance, note) or (None, distance, reason-to-skip).
+        min_dist: optional smaller floor than SL_MIN_PCT% of entry (premium points; scalp mode)."""
         c = self.cfg
         budget = self.remaining_budget() - est_round_trip_charges
         pct_dist = entry * float(c.SL_PCT) / 100.0
         budget_dist = budget / qty if qty > 0 else 0.0
         dist = min(pct_dist, budget_dist)
-        if dist < entry * float(c.SL_MIN_PCT) / 100.0:
+        floor = entry * float(c.SL_MIN_PCT) / 100.0
+        scalp_floor = min_dist is not None and 0 < float(min_dist) < floor
+        if scalp_floor:
+            floor = float(min_dist)
+        if dist < floor or dist <= 0:
+            if scalp_floor:
+                return None, dist, ("SL %.2f (%.1f%%) tighter than the scalp stop's expected premium move %.2f "
+                                    "(budget Rs %.0f)" % (dist, 100.0 * dist / entry if entry else 0, floor, budget))
             return None, dist, ("SL %.2f (%.1f%%) tighter than %.0f%% of premium (budget Rs %.0f)"
                                 % (dist, 100.0 * dist / entry if entry else 0, c.SL_MIN_PCT, budget))
         trigger = round_tick(entry - dist, tick, "up")       # rounding up = slightly tighter stop
         if trigger <= tick or trigger >= entry:
             return None, dist, "SL price invalid (%.2f)" % trigger
         src = "25%" if pct_dist <= budget_dist else "budget"
-        return trigger, dist, "SL %.2f (%s, dist %.2f = %.1f%%)" % (trigger, src, dist, 100.0 * dist / entry)
+        extra = ""
+        if scalp_floor and dist < entry * float(c.SL_MIN_PCT) / 100.0:
+            extra = ", backstop beyond the scalp stop's expected %.2f" % floor
+        return trigger, dist, "SL %.2f (%s, dist %.2f = %.1f%%%s)" % (trigger, src, dist, 100.0 * dist / entry, extra)
 
 
 def trailing_stop(entry, high_water, ltp, current_sl, be_done, cfg, tick):

@@ -17,6 +17,7 @@ import main
 from broker import Broker
 from conftest import FIXTURES
 from fake_dhan import FakeDhan, make_history, make_minute_history
+from risk import ChargeModel
 from kronos_gate import GateResult
 from orders import OrderManager
 from test_feed import FakeClock, full, ticker
@@ -773,6 +774,51 @@ def test_scalp_needs_atr(caplog):
     h.candle(at("10:00:00"), {"NIFTY": -1, "BANKNIFTY": 0})
     h.evaluate(at("10:05:00"))
     assert h.s.position is None and "scalp: no ATR(10000) of the futures candles" in caplog.text
+
+
+def squeezed_cap(dist_points=7.0, premium=100.0, qty=65):
+    """A DAILY_LOSS_CAP that leaves room for only `dist_points` of option stop after the round-trip charges."""
+    cm = ChargeModel(main.build_config())
+    return dist_points * qty + cm.round_trip(premium * qty, premium * qty)
+
+
+def test_scalp_trades_when_the_budget_stop_sits_beyond_the_scalp_stop(caplog):
+    cap = squeezed_cap()                                        # a 7% stop: the plain rule skips it ...
+    h = s5_entry(caplog, DAILY_LOSS_CAP=cap)
+    assert h.s.position is None and "tighter than 10% of premium" in caplog.text
+    caplog.clear()
+    h, pos, p = scalp_entry(caplog, DAILY_LOSS_CAP=cap)         # ... scalp mode: the futures stop is the exit
+    need = 0.5 * 1.0 * p.atr * 1.25                             # no greeks in the chain: delta 0.5
+    assert need < 7.0
+    assert "backstop beyond the scalp stop's expected %.2f" % need in caplog.text
+    assert 92.0 < pos.sl_trigger < 94.0 and h.orders("SELL")    # exchange stop placed ~7 points down
+
+
+def test_scalp_backstop_skips_when_it_would_sit_inside_the_scalp_stop(caplog):
+    caplog.set_level("INFO")
+    h = Harness(minutes=vpin_minutes(-4.0), **dict(SCALP, DAILY_LOSS_CAP=squeezed_cap(),
+                                                    SCALP_BACKSTOP_BUFFER=1000.0))
+    h.start()
+    prime_option_book(h)
+    h.candle(at("10:00:00"), {"NIFTY": -1, "BANKNIFTY": 0})
+    h.evaluate(at("10:05:00"))
+    assert h.s.position is None and "tighter than 10% of premium" in caplog.text  # floor above 10%: plain rule
+
+
+def test_scalp_backstop_need_uses_the_chain_delta():
+    h = Harness(minutes=vpin_minutes(-4.0), **SCALP)
+    h.start()
+    us = h.s.u["NIFTY"]
+    us.atr = 40.0
+    assert h.s._scalp_backstop_need(us, {"greeks": {"delta": -0.4}}) == pytest.approx(0.4 * 40.0 * 1.25)
+    assert h.s._scalp_backstop_need(us, {"security_id": 1}) == pytest.approx(0.5 * 40.0 * 1.25)
+    assert h.s._scalp_backstop_need(us, {"greeks": {"delta": "n/a"}}) == pytest.approx(0.5 * 40.0 * 1.25)
+    h.s.cfg.SCALP_BACKSTOP_BUFFER = 0.0
+    assert h.s._scalp_backstop_need(us, {}) is None
+    h2 = Harness(minutes=vpin_minutes(-4.0), **VPIN)
+    h2.start()
+    if not h2.s.scalp:
+        assert h2.s._scalp_backstop_need(h2.s.u["NIFTY"], {}) is None
 
 
 def test_vwap_filter_keeps_s5_with_the_trend(caplog):

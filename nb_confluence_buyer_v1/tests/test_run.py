@@ -273,7 +273,8 @@ def test_run_scalp_settings_are_logged_at_start(offline, capsys):
     assert "either way, CE only above the futures VWAP and PE only below; flow exit on" in out
     assert ("Scalp exits: futures target 1.5 ATR, stop 1 ATR (reward : risk 1.5 : 1), time stop 20 min, breakeven "
             "off | ATR(14) of 5-minute futures candles; the option's exchange stop (25% of premium) stays as the "
-            "backstop") in out
+            "backstop (tighter when the loss budget needs it, down to 1.25 x the futures stop's expected premium "
+            "move)") in out
     assert "EOD SUMMARY 2026-12-07 (LIVE)" in out and "Strategy process finished." in out
 
 

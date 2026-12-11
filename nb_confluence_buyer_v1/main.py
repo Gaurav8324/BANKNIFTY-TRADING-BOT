@@ -158,6 +158,10 @@ SCALP_TARGET_ATR = 1.5             # book the profit when the futures move 1.5 A
 SCALP_STOP_ATR = 1.0               # cut the loss when they move 1.0 ATR against it (reward : risk 1.5 : 1)
 SCALP_TIME_STOP_MINUTES = 20       # exit after 20 minutes whatever the price (0 = off)
 SCALP_BREAKEVEN_ATR = 0.0          # >0: move the futures stop to the entry price after this much profit
+SCALP_BACKSTOP_BUFFER = 1.25       # scalp mode: when the loss budget only allows an exchange stop tighter than
+                                   #   SL_MIN_PCT of premium, still trade if that stop is wider than the futures
+                                   #   stop's expected premium move (option delta x SCALP_STOP_ATR x ATR) times
+                                   #   this buffer, so the backstop sits beyond the real exit. 0 = off
 
 # --- charges (estimates; Rs and %) ----------------------------------------------------------
 BROKERAGE_PER_ORDER = 20.0
@@ -245,6 +249,7 @@ _CONFIG = {    # every CONFIG setting above, by name (tests check this list is c
     "SUPER_ORDER_TARGET_PCT": SUPER_ORDER_TARGET_PCT, "SCALP_MODE": SCALP_MODE,
     "SCALP_ATR_PERIOD": SCALP_ATR_PERIOD, "SCALP_TARGET_ATR": SCALP_TARGET_ATR, "SCALP_STOP_ATR": SCALP_STOP_ATR,
     "SCALP_TIME_STOP_MINUTES": SCALP_TIME_STOP_MINUTES, "SCALP_BREAKEVEN_ATR": SCALP_BREAKEVEN_ATR,
+    "SCALP_BACKSTOP_BUFFER": SCALP_BACKSTOP_BUFFER,
     "BROKERAGE_PER_ORDER": BROKERAGE_PER_ORDER,
     "STT_SELL_PCT": STT_SELL_PCT, "TXN_PCT": TXN_PCT, "SEBI_PCT": SEBI_PCT,
     "STAMP_BUY_PCT": STAMP_BUY_PCT, "IPFT_PCT": IPFT_PCT, "GST_PCT": GST_PCT,
@@ -465,8 +470,10 @@ class Strategy:
                      ", CE only above the futures VWAP and PE only below" if c.VPIN_VWAP_FILTER else "",
                      self._filter_text(), "on" if c.VPIN_EXIT_ON_FLOW_FLIP else "off")
         if self.scalp:
-            log.info("Scalp exits: %s; the option's exchange stop (%.0f%% of premium) stays as the backstop",
-                     self._scalp_text(), c.SL_PCT)
+            log.info("Scalp exits: %s; the option's exchange stop (%.0f%% of premium) stays as the backstop%s",
+                     self._scalp_text(), c.SL_PCT,
+                     " (tighter when the loss budget needs it, down to %g x the futures stop's expected premium move)"
+                     % float(c.SCALP_BACKSTOP_BUFFER) if float(c.SCALP_BACKSTOP_BUFFER or 0) > 0 else "")
         if not self.cal.is_trading_day(self.today):
             log.info("Market closed today (weekend/NSE holiday). Nothing to do.")
             return False
@@ -1383,6 +1390,25 @@ class Strategy:
                  fmt(g.elapsed, 1) if g else "-", ev.decision, ev.skip or "-")
 
     # ------------------------------------------------------------------ entry
+    def _scalp_backstop_need(self, us, leg):
+        """Scalp mode: the option premium the futures stop is expected to cost (delta x SCALP_STOP_ATR x ATR),
+        times SCALP_BACKSTOP_BUFFER; an exchange stop at least this wide sits beyond the real exit. None when
+        not in scalp mode or it is switched off. Delta from the option chain's greeks, else an estimate."""
+        c = self.cfg
+        buf = float(c.SCALP_BACKSTOP_BUFFER or 0)
+        if not self.scalp or buf <= 0 or not us.atr > 0 or not float(c.SCALP_STOP_ATR or 0) > 0:
+            return None
+        delta = None
+        g = (leg or {}).get("greeks") if isinstance(leg, dict) else None
+        if isinstance(g, dict):
+            try:
+                delta = abs(float(g.get("delta")))
+            except (TypeError, ValueError):
+                delta = None
+        if not delta or not 0.02 <= delta <= 1.0:
+            delta = min(0.5 + 0.1 * max(int(c.OPTION_STRIKE_OFFSET), 0), 0.9)
+        return delta * float(c.SCALP_STOP_ATR) * float(us.atr) * buf
+
     def try_enter(self, ev):
         c = self.cfg
         us = self.u[ev.name]
@@ -1419,7 +1445,8 @@ class Strategy:
         if spread_pct > c.MAX_SPREAD_PCT:
             return False, "spread %.2f%% > %.2f%% (bid %.2f ask %.2f)" % (spread_pct, c.MAX_SPREAD_PCT, bid, ask)
         est_rt = self.charges.round_trip(ask * qty, ask * qty)
-        trig, dist, note = self.risk.initial_stop(ask, qty, contract.tick_size, est_rt)
+        sl_floor = self._scalp_backstop_need(us, leg)
+        trig, dist, note = self.risk.initial_stop(ask, qty, contract.tick_size, est_rt, min_dist=sl_floor)
         if trig is None:
             return False, note
         fr = self.broker.fund_limits()
@@ -1445,7 +1472,8 @@ class Strategy:
         no = self.risk.entries + 1
 
         def sl_fn(px):
-            t2, _, n2 = self.risk.initial_stop(px, qty, contract.tick_size, self.charges.round_trip(px * qty, px * qty))
+            t2, _, n2 = self.risk.initial_stop(px, qty, contract.tick_size, self.charges.round_trip(px * qty, px * qty),
+                                               min_dist=sl_floor)
             return t2, n2
 
         pos, note = self.om.enter(no, ev.name, ev.direction, contract, ask, qty, sl_fn)
@@ -1456,7 +1484,8 @@ class Strategy:
         self.risk.charges += self.charges.order("BUY", pos.entry_price * pos.qty)
         self.position = pos
         trig, dist, snote = self.risk.initial_stop(pos.entry_price, pos.qty, contract.tick_size,
-                                                    self.charges.order("SELL", pos.entry_price * pos.qty))
+                                                    self.charges.order("SELL", pos.entry_price * pos.qty),
+                                                    min_dist=sl_floor)
         if trig is None:
             log.error("Stop not computable after fill (%s): exiting immediately", snote)
             self.close_position("risk budget exhausted after fill")

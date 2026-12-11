@@ -57,6 +57,30 @@ def test_initial_stop_skips_when_tighter_than_10_percent(cfg):
     assert trig is None and "tighter than 10%" in note
 
 
+def test_initial_stop_scalp_floor_accepts_a_backstop_beyond_the_scalp_stop(cfg):
+    r = DayRisk(cfg, ChargeModel(cfg))
+    r.realized_gross = -(2000.0 - 7 * 65)    # 7 points on 65 qty = 7% of premium: below the 10% rule
+    trig, dist, note = r.initial_stop(100.0, 65, 0.05)
+    assert trig is None and "tighter than 10%" in note
+    trig, dist, note = r.initial_stop(100.0, 65, 0.05, min_dist=5.0)  # the scalp stop costs ~5 points
+    assert dist == pytest.approx(7.0) and trig == 93.0
+    assert "budget" in note and "backstop beyond the scalp stop's expected 5.00" in note
+    trig, dist, note = r.initial_stop(100.0, 65, 0.05, min_dist=8.0)  # the backstop would sit inside it
+    assert trig is None and "tighter than the scalp stop's expected premium move 8.00" in note
+
+
+def test_initial_stop_scalp_floor_never_raises_the_10_percent_rule(cfg):
+    r = DayRisk(cfg, ChargeModel(cfg))
+    trig, dist, note = r.initial_stop(100.0, 65, 0.05, min_dist=30.0)  # wider than 10%: plain rules apply
+    assert trig == 75.0 and "25%" in note and "backstop" not in note
+    r.realized_gross = -(2000.0 - 9 * 65)
+    trig, dist, note = r.initial_stop(100.0, 65, 0.05, min_dist=12.0)
+    assert trig is None and "tighter than 10%" in note
+    r.realized_gross = -2000.0                # nothing left: never a zero-distance stop
+    trig, dist, note = r.initial_stop(100.0, 65, 0.05, min_dist=0.0)
+    assert trig is None
+
+
 def test_loss_cap_includes_open_mtm_and_charges(risk):
     risk.realized_gross = -1000.0
     risk.charges = 100.0
