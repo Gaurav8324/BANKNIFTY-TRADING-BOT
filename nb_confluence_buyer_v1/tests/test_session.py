@@ -7,6 +7,7 @@ loss cap, kill switch, tie-break and restart rebuild.
 
 from datetime import date, datetime
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -803,3 +804,67 @@ def test_entry_pause_blocks_entries(caplog):
 def test_bad_entry_pause_is_rejected():
     with pytest.raises(ValueError, match="ENTRY_PAUSE"):
         main.Strategy(main.build_config({"ENTRY_PAUSE": "lunch"}))
+
+
+# ------------------------------------------------- S5 entry filters, contract choice
+def s5_entry(caplog, tweak=None, **over):
+    """A NIFTY sell-off candle under plain S5 (whatever the build's defaults) with `over` settings."""
+    caplog.set_level("INFO")
+    cfg = dict(VPIN, VPIN_VWAP_FILTER=False, SCALP_MODE=False, ENTRY_PAUSE="")
+    cfg.update(over)
+    h = Harness(minutes=vpin_minutes(-4.0), tweak=tweak, **cfg)
+    h.start()
+    prime_option_book(h)
+    h.candle(at("10:00:00"), {"NIFTY": -1, "BANKNIFTY": 0})
+    h.evaluate(at("10:05:00"))
+    return h
+
+
+def test_oi_filter_wants_new_positions_behind_the_flow(caplog):
+    h = s5_entry(caplog, VPIN_OI_CONFIRM=True)
+    assert h.s.position is not None and h.s.position.side == "PE", caplog.text[-3000:]
+    assert "net flow -0.74, OI +60000 in 15 min)" in caplog.text  # 10,050,000 live vs 9,990,000 at 09:45
+
+    def crowded(hist, m):                                        # OI was far higher 15 min ago: positions closing
+        sid = m.futures("NIFTY", TODAY).security_id
+        hist[sid]["oi"] = np.full(len(hist[sid]["oi"]), 2e7)
+
+    caplog.clear()
+    h = s5_entry(caplog, tweak=crowded, VPIN_OI_CONFIRM=True)
+    assert h.s.position is None and not h.orders("BUY")
+    assert "but futures OI -9950000 in 15 min (no new positions)" in caplog.text
+
+
+def test_cost_and_stretch_filters(caplog):
+    h = s5_entry(caplog, VPIN_MAX_COST_ATR=0.01)
+    assert h.s.position is None and "net flow -0.74, but costs 3.0 pts = 0.48 ATR > 0.01)" in caplog.text
+    caplog.clear()
+    h = s5_entry(caplog, VPIN_MAX_VWAP_ATR=0.1)                  # the futures fell well below their VWAP
+    assert h.s.position is None and "but futures 3.0 ATR below VWAP > 0.1)" in caplog.text
+    caplog.clear()
+    h = s5_entry(caplog, VPIN_MAX_VWAP_ATR=50.0, VPIN_MAX_COST_ATR=5.0)
+    assert h.s.position is not None and "| ATR=6.14 |" in caplog.text   # loose limits: the entry goes ahead
+
+
+def test_strike_offset_buys_in_the_money(caplog):
+    caplog.set_level("INFO")
+    h = Harness(minutes=vpin_minutes(-4.0), **dict(VPIN, VPIN_VWAP_FILTER=False, SCALP_MODE=False, ENTRY_PAUSE="",
+                                                     OPTION_STRIKE_OFFSET=1))
+    h.start()
+    itm = h.s.master.option("NIFTY", Harness.expiry("NIFTY"), SPOT["NIFTY"] + STEP["NIFTY"], "PE")
+    h.dhan.set_market(int(itm.security_id), 130.0, 129.95, 130.0)
+    h.candle(at("10:00:00"), {"NIFTY": -1, "BANKNIFTY": 0})
+    h.evaluate(at("10:05:00"))
+    pos = h.s.position
+    assert pos is not None and pos.side == "PE" and pos.contract.strike == 26050.0, caplog.text[-3000:]
+    assert int(pos.contract.security_id) == int(itm.security_id)
+
+
+def test_min_days_to_expiry_skips_the_weekly_due_tomorrow(caplog, monkeypatch):
+    monkeypatch.setattr(Harness, "expiry", staticmethod(
+        lambda name: date(2026, 12, 15) if name == "NIFTY" else date(2026, 12, 29)))
+    h = s5_entry(caplog, OPTION_MIN_DAYS_TO_EXPIRY=3)
+    assert "NIFTY option expiry: 2026-12-15" in caplog.text and "BANKNIFTY option expiry: 2026-12-29" in caplog.text
+    pos = h.s.position
+    assert pos is not None and pos.contract.expiry == date(2026, 12, 15), caplog.text[-3000:]
+    assert [kw["expiry"] for name, kw in h.dhan.calls if name == "option_chain"] == ["2026-12-15"]

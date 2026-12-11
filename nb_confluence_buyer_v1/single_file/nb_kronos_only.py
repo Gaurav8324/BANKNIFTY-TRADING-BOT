@@ -27,6 +27,9 @@ EMA_EXIT_MODE = "cross"            # exit when index closes against EMA9: close 
 UNDERLYINGS = ["NIFTY", "BANKNIFTY"]   # SYMBOL_NAME in Dhan's instrument master
 TIE_BREAK_ORDER = ["NIFTY", "BANKNIFTY"]  # equal Kronos agreement -> first wins
 LOTS = 1
+OPTION_STRIKE_OFFSET = 0           # 0 = ATM; 1 = one strike in the money (CE: next lower strike, PE: next higher)
+OPTION_MIN_DAYS_TO_EXPIRY = 1      # nearest expiry at least this many calendar days away (1: never the one
+                                   #   expiring today)
 FUT_ROLL_ON_EXPIRY_DAY = True      # on the monthly expiry day use next month's future
 INSTRUMENT_MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master-detailed.csv"
 
@@ -109,9 +112,16 @@ VPIN_FLOW_BUCKETS = 5              # direction = net buy-sell volume of the last
 VPIN_FLOW_MIN = 0.15               # ... at least 15% of their volume (+ CE, - PE)
 VPIN_EXIT_ON_FLOW_FLIP = True      # with S5: exit when that net flow turns this far against the position
 VPIN_VWAP_FILTER = False           # True: S5 buys CE only above the futures VWAP and PE only below (with the trend)
+VPIN_OI_CONFIRM = False            # True: S5 also needs the futures OI up over the last 15 minutes (new positions)
+VPIN_MAX_VWAP_ATR = 0.0            # >0: skip S5 when the futures are already this many ATR past VWAP its way
+VPIN_MAX_COST_ATR = 0.0            # >0: skip S5 when the round-trip cost is more than this many ATR (quiet market)
 VPIN_REPLAY_DAYS = 0               # >0: do not trade; replay S5 (with these settings) over the last N sessions of
                                    #     Dhan's 1-minute futures history, log each trade in futures points and a
                                    #     table of variations of the settings, then stop (max 45)
+VPIN_REPLAY_OPTIONS = True         # with VPIN_REPLAY_DAYS: also price every replayed trade on its option (Dhan's
+                                   #     expired-options and intraday option data) and compare strikes / expiries
+VPIN_REPLAY_OPTION_CALLS = 1500    # at most this many option-data calls in one replay (about 1 s each)
+VPIN_REPLAY_SLIPPAGE_PCT = 0.2     # replay: option slippage per side, % of premium (at least 2 ticks)
 
 # --- risk ------------------------------------------------------------------------------
 MAX_OPEN_POSITIONS = 1
@@ -181,8 +191,8 @@ DRY_RUN_VAR = "{{DRY_RUN}}"                     # optional: "true" overrides DRY
 _CONFIG = {    # every CONFIG setting above, by name (tests check this list is complete)
     "DRY_RUN": DRY_RUN, "TAG_PREFIX": TAG_PREFIX, "STRATEGY_NAME": STRATEGY_NAME,
     "SIGNALS": SIGNALS, "EMA_EXIT_MODE": EMA_EXIT_MODE, "UNDERLYINGS": UNDERLYINGS,
-    "TIE_BREAK_ORDER": TIE_BREAK_ORDER, "LOTS": LOTS,
-    "FUT_ROLL_ON_EXPIRY_DAY": FUT_ROLL_ON_EXPIRY_DAY,
+    "TIE_BREAK_ORDER": TIE_BREAK_ORDER, "LOTS": LOTS, "OPTION_STRIKE_OFFSET": OPTION_STRIKE_OFFSET,
+    "OPTION_MIN_DAYS_TO_EXPIRY": OPTION_MIN_DAYS_TO_EXPIRY, "FUT_ROLL_ON_EXPIRY_DAY": FUT_ROLL_ON_EXPIRY_DAY,
     "INSTRUMENT_MASTER_URL": INSTRUMENT_MASTER_URL, "SESSION_START": SESSION_START,
     "SESSION_END": SESSION_END, "ENTRY_START": ENTRY_START, "ENTRY_END": ENTRY_END, "ENTRY_PAUSE": ENTRY_PAUSE,
     "SQUARE_OFF_TIME": SQUARE_OFF_TIME, "EOD_SUMMARY_TIME": EOD_SUMMARY_TIME,
@@ -215,7 +225,10 @@ _CONFIG = {    # every CONFIG setting above, by name (tests check this list is c
     "VPIN_CDF_MIN": VPIN_CDF_MIN, "VPIN_CDF_BUCKETS": VPIN_CDF_BUCKETS,
     "VPIN_MIN_HISTORY_BUCKETS": VPIN_MIN_HISTORY_BUCKETS, "VPIN_FLOW_BUCKETS": VPIN_FLOW_BUCKETS,
     "VPIN_FLOW_MIN": VPIN_FLOW_MIN, "VPIN_EXIT_ON_FLOW_FLIP": VPIN_EXIT_ON_FLOW_FLIP,
-    "VPIN_VWAP_FILTER": VPIN_VWAP_FILTER, "VPIN_REPLAY_DAYS": VPIN_REPLAY_DAYS,
+    "VPIN_VWAP_FILTER": VPIN_VWAP_FILTER, "VPIN_OI_CONFIRM": VPIN_OI_CONFIRM, "VPIN_MAX_VWAP_ATR": VPIN_MAX_VWAP_ATR,
+    "VPIN_MAX_COST_ATR": VPIN_MAX_COST_ATR, "VPIN_REPLAY_DAYS": VPIN_REPLAY_DAYS,
+    "VPIN_REPLAY_OPTIONS": VPIN_REPLAY_OPTIONS, "VPIN_REPLAY_OPTION_CALLS": VPIN_REPLAY_OPTION_CALLS,
+    "VPIN_REPLAY_SLIPPAGE_PCT": VPIN_REPLAY_SLIPPAGE_PCT,
     "MAX_OPEN_POSITIONS": MAX_OPEN_POSITIONS, "MAX_ENTRIES_PER_DAY": MAX_ENTRIES_PER_DAY,
     "COOLDOWN_CANDLES_AFTER_EXIT": COOLDOWN_CANDLES_AFTER_EXIT, "DAILY_LOSS_CAP": DAILY_LOSS_CAP,
     "MAX_SPREAD_PCT": MAX_SPREAD_PCT, "FUNDS_BUFFER_PCT": FUNDS_BUFFER_PCT,
@@ -1011,6 +1024,61 @@ def s5_vwap_filter(sig, close, vwap):
                   v)
 
 
+def _vp_num(x):
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return float("nan")
+    return v if math.isfinite(v) else float("nan")
+
+
+def cost_points(round_trip, lot, price, delta=0.5, slip_frac=0.00004):
+    """Round-trip cost of one ATM lot in futures points: the charges (Rs) / (0.5 delta x lot) plus about one
+    NIFTY point (0.004% of the futures price) of spread and delay."""
+    return float(round_trip) / (float(delta) * float(lot)) + float(slip_frac) * float(price)
+
+
+def s5_entry_filters(sig, close, vwap, atr, oi_now=None, oi_then=None, cost=0.0, max_vwap_atr=0.0, oi_confirm=False,
+                     max_cost_atr=0.0):
+    """Extra S5 entry checks, each off at 0 / False; the reason says which one blocked.
+
+    max_cost_atr  skip when the round-trip cost (futures points, cost_points) is more than this many ATR: in a
+                  quiet market a 1.5 ATR target hardly pays for the trade.
+    max_vwap_atr  skip when the futures are already more than this many ATR beyond their VWAP in the signal's
+                  direction: a late entry into a stretched move.
+    oi_confirm    the futures OI must have risen over the last 15 minutes: new positions behind the flow, not
+                  short covering (CE) or long liquidation (PE), which tend to fade sooner."""
+    if sig.direction == 0 or not (max_cost_atr > 0 or max_vwap_atr > 0 or oi_confirm):
+        return sig
+    d = sig.direction
+    a, c, w = _vp_num(atr), _vp_num(close), _vp_num(vwap)
+    v = dict(sig.values, atr=a)
+    reason = sig.reason
+    if max_cost_atr > 0:
+        if not a > 0:
+            return Signal(0, reason + ", but the ATR is unknown (cost filter)", v)
+        v["cost_atr"] = float(cost) / a
+        if float(cost) > max_cost_atr * a:
+            return Signal(0, reason + ", but costs %.1f pts = %.2f ATR > %.2f" % (cost, cost / a, max_cost_atr), v)
+    if max_vwap_atr > 0:
+        if not (a > 0 and math.isfinite(c) and math.isfinite(w)):
+            return Signal(0, reason + ", but the VWAP or ATR is unknown (stretch filter)", v)
+        s = d * (c - w) / a
+        v["stretch"] = s
+        if s > max_vwap_atr:
+            return Signal(0, reason + ", but futures %.1f ATR %s VWAP > %.1f" % (s, "above" if d > 0 else "below",
+                                                                              max_vwap_atr), v)
+    if oi_confirm:
+        n, t = _vp_num(oi_now), _vp_num(oi_then)
+        if not (n > 0 and t > 0):
+            return Signal(0, reason + ", but the futures OI is unknown", v)
+        v["oi_change"] = n - t
+        if n <= t:
+            return Signal(0, reason + ", but futures OI %+.0f in 15 min (no new positions)" % (n - t), v)
+        reason += ", OI %+.0f in 15 min" % (n - t)
+    return Signal(d, reason, v)
+
+
 # --------------------------------------------------------------------------- #
 # replay over history (VPIN_REPLAY_DAYS): how S5 would have traded, in futures points
 # --------------------------------------------------------------------------- #
@@ -1023,6 +1091,9 @@ class ReplayTrade:
     exit: float = float("nan")
     reason: str = ""
     plan: object = None                # ScalpPlan with the scalp exits, None for S5's own exits only
+    entry_bar: int = 0                 # start of the 1-minute bar whose close is the entry price
+    exit_bar: int = 0                  # start of the 1-minute bar the exit price comes from ...
+    exit_at: str = "close"             # ... its close, its open, or a "level" (target / stop) inside it
 
     @property
     def points(self):
@@ -1036,6 +1107,9 @@ class ReplayState:
     r: VpinResult                      # VPIN exactly as compute_vpin(df, ts) gives it
     vwap: float                        # the day's futures VWAP (typical price x volume of its bars) up to ts
     atr: float                         # ATR of the 5-minute candles (made of the 1-minute bars) closed by ts
+    oi: float = float("nan")           # futures OI at that bar (last known) ...
+    oi_then: float = float("nan")      # ... and 15 minutes earlier
+    bar: int = 0                       # start of that 1-minute bar
 
 
 @dataclass
@@ -1062,6 +1136,9 @@ class ReplayRule:
     time_stop: int = 0                 # minutes (0 = none)
     breakeven_atr: float = 0.0
     flow_exit: bool = True             # exit when the net flow turns flow_min against the position
+    max_vwap_atr: float = 0.0          # entry filters (s5_entry_filters), 0 / False = off
+    oi_confirm: bool = False
+    max_cost_atr: float = 0.0
 
     @property
     def scalp(self):
@@ -1071,9 +1148,14 @@ class ReplayRule:
     def needs_atr(self):
         return self.target_atr > 0 or self.stop_atr > 0 or self.breakeven_atr > 0
 
+    @property
+    def filtered(self):
+        return self.max_vwap_atr > 0 or self.oi_confirm or self.max_cost_atr > 0
+
     def key(self):
         return (self.cdf_min, self.flow_min, self.vwap_filter, tuple(self.pause), self.target_atr, self.stop_atr,
-                self.time_stop, self.breakeven_atr, self.flow_exit)
+                self.time_stop, self.breakeven_atr, self.flow_exit, self.max_vwap_atr, self.oi_confirm,
+                self.max_cost_atr)
 
 
 def vp_hhmm(ts):
@@ -1102,8 +1184,10 @@ def vpin_states(df, sessions, atr_period=14, buckets_per_day=50, window=25, adv_
     opens, closes = col("open"), col("close")
     highs, lows = col("high", np.maximum(opens, closes)), col("low", np.minimum(opens, closes))
     vols = np.nan_to_num(col("volume"), nan=0.0)
+    ois = col("oi", np.full(len(starts), np.nan))
     ok = np.isfinite(opens) & np.isfinite(closes)
     starts, opens, closes, highs, lows, vols = starts[ok], opens[ok], closes[ok], highs[ok], lows[ok], vols[ok]
+    ois = pd.Series(np.where(np.isfinite(ois[ok]) & (ois[ok] > 0), ois[ok], np.nan)).ffill().to_numpy(dtype=float)
     highs = np.where(np.isfinite(highs), np.maximum(highs, np.maximum(opens, closes)), np.maximum(opens, closes))
     lows = np.where(np.isfinite(lows), np.minimum(lows, np.minimum(opens, closes)), np.minimum(opens, closes))
     days = vp_days(starts)
@@ -1175,20 +1259,29 @@ def vpin_states(df, sessions, atr_period=14, buckets_per_day=50, window=25, adv_
                             r.ready, r.reason = True, "ok"
             vw = float(pv[j - lo] / vv[j - lo]) if vv[j - lo] > 0 else float("nan")
             ci = int(np.searchsorted(c_end, b, side="right")) - 1
-            out.append(ReplayState(int(b), float(closes[j]), r, vw, float(c_atr[ci]) if ci >= 0 else float("nan")))
+            jt = int(np.searchsorted(ends, b - 900, side="right")) - 1          # 15 minutes earlier (OI filter)
+            out.append(ReplayState(int(b), float(closes[j]), r, vw, float(c_atr[ci]) if ci >= 0 else float("nan"),
+                                   float(ois[j]), float(ois[jt]) if jt >= 0 else float("nan"), int(starts[j])))
             b += 300
         rd.states[d] = out
     return rd
 
 
-def _vp_signal(st, rule):
-    """S5 at a replay boundary, with the rule's thresholds and VWAP filter."""
+def _vp_signal(st, rule, cost=0.0):
+    """S5 at a replay boundary, with the rule's thresholds, VWAP filter and entry filters (`cost`: round-trip
+    cost in futures points, for the cost filter)."""
     s = s5_vpin(st.r, rule.cdf_min, rule.flow_min)
-    return s5_vwap_filter(s, st.px, st.vwap) if rule.vwap_filter else s
+    if rule.vwap_filter:
+        s = s5_vwap_filter(s, st.px, st.vwap)
+    if rule.filtered:
+        s = s5_entry_filters(s, st.px, st.vwap, st.atr, st.oi, st.oi_then, cost, rule.max_vwap_atr, rule.oi_confirm,
+                             rule.max_cost_atr)
+    return s
 
 
 def _vp_minute_exit(rd, plan, i):
-    """Run 1-minute bar i through a scalp plan: (exit price, exit time, reason) or None.
+    """Run 1-minute bar i through a scalp plan: (exit price, exit time, reason, where) or None; `where` says
+    which price of the bar it is: "open", "level" (a stop / target level or an extreme inside it) or "close".
 
     Inside a bar the price is taken to go open -> adverse extreme -> favourable extreme -> close, so a
     bar that touches both the stop and the target counts as a stop. A bar that opens beyond the stop
@@ -1199,14 +1292,15 @@ def _vp_minute_exit(rd, plan, i):
     worst, best = (lo, h) if plan.direction > 0 else (h, lo)
     for k, (px, t) in enumerate(((o, st), (worst, st + 20), (best, st + 40), (c, st + 59))):
         kind, level = scalp_exit(plan, px, t)
+        where = ("open", "level", "level", "close")[k]
         if kind == "stop":
-            return (px if k == 0 else level), t + 1, "breakeven stop" if plan.be_done else "stop"
+            return (px if k == 0 else level), t + 1, "breakeven stop" if plan.be_done else "stop", where
         if kind == "target":
-            return level, t + 1, "target"
+            return level, t + 1, "target", where
         if kind == "time":                         # bars missing past the deadline: first price after it
-            return px, t + 1, "time stop"
+            return px, t + 1, "time stop", where
     if plan.deadline and st + _VP_BAR >= plan.deadline:
-        return c, st + _VP_BAR + 1, "time stop"
+        return c, st + _VP_BAR + 1, "time stop", "close"
     return None
 
 
@@ -1216,16 +1310,19 @@ def _vp_scan(rd, pos, i, hi, upto):
         hit = _vp_minute_exit(rd, pos.plan, i)
         i += 1
         if hit is not None:
-            pos.exit, pos.exit_ts, pos.reason = hit
+            pos.exit, pos.exit_ts, pos.reason, pos.exit_at = hit
+            pos.exit_bar = int(rd.starts[i - 1])
             break
     return i
 
 
-def replay_rule(rd, rule, entry_start="09:30", entry_end="14:30", square_off="15:15", cooldown=1, max_entries=2):
+def replay_rule(rd, rule, entry_start="09:30", entry_end="14:30", square_off="15:15", cooldown=1, max_entries=2,
+                cost=0.0):
     """Trades of one rule over the replayed days, the way the strategy trades it: one position at a time,
     `max_entries` a day, `cooldown` full candles after an exit. An entry at a 5-minute boundary fills at
     that boundary's futures price. Scalp exits are checked on every 1-minute bar; the flow exit and the
-    square-off at the 5-minute boundaries. Futures points only (the option's own stop is not simulated)."""
+    square-off at the 5-minute boundaries. Futures points only (the option's own stop is not simulated).
+    `cost`: round-trip cost in futures points, used by the rule's cost filter."""
     trades = []
     for d in rd.replay_days:
         sts = rd.states.get(d) or []
@@ -1247,12 +1344,12 @@ def replay_rule(rd, rule, entry_start="09:30", entry_end="14:30", square_off="15
                 elif rule.flow_exit and vpin_flow_against(st.r, pos.direction, rule.flow_min):
                     why = "flow exit %+.2f" % st.r.flow
                 if why:
-                    pos.exit_ts, pos.exit, pos.reason = b, st.px, why
+                    pos.exit_ts, pos.exit, pos.reason, pos.exit_bar, pos.exit_at = b, st.px, why, st.bar, "close"
                     trades.append(pos)
                     pos, last_exit = None, b + 1          # the live exit lands just after the boundary
             if pos is not None or not entry_start <= hhmm <= entry_end or entries >= int(max_entries):
                 continue
-            s = _vp_signal(st, rule)
+            s = _vp_signal(st, rule, cost)
             if s.direction == 0 or any(a <= hhmm < z for a, z in rule.pause):
                 continue
             if last_exit is not None:
@@ -1265,7 +1362,7 @@ def replay_rule(rd, rule, entry_start="09:30", entry_end="14:30", square_off="15
                     continue
                 plan = scalp_plan(s.direction, st.px, st.atr, b, rule.target_atr, rule.stop_atr, rule.time_stop,
                                   rule.breakeven_atr)
-            pos = ReplayTrade(s.direction, b, st.px, plan=plan)
+            pos = ReplayTrade(s.direction, b, st.px, plan=plan, entry_bar=st.bar)
             entries += 1
             i = int(np.searchsorted(rd.starts, b, side="left"))
         if pos is not None:
@@ -1274,11 +1371,12 @@ def replay_rule(rd, rule, entry_start="09:30", entry_end="14:30", square_off="15
                 _vp_scan(rd, pos, i, hi, last_end)
             if not pos.exit_ts:
                 pos.exit_ts, pos.exit, pos.reason = last_end, float(rd.closes[hi - 1]), "end of data"
+                pos.exit_bar, pos.exit_at = int(rd.starts[hi - 1]), "close"
             trades.append(pos)
     return trades
 
 
-def replay_signals(rd, rule, entry_start="09:30", entry_end="14:30", horizons=(15, 30, 60)):
+def replay_signals(rd, rule, entry_start="09:30", entry_end="14:30", horizons=(15, 30, 60), cost=0.0):
     """(ts, direction, cdf, flow, moves) for each S5 signal of the rule inside the entry window, whether or
     not it was traded; `moves` = {minutes: futures change over that many minutes in the signal's direction,
     NaN past the day's data}."""
@@ -1292,7 +1390,7 @@ def replay_signals(rd, rule, entry_start="09:30", entry_end="14:30", horizons=(1
         for st in rd.states.get(d) or []:
             if not entry_start <= vp_hhmm(st.ts) <= entry_end:
                 continue
-            s = _vp_signal(st, rule)
+            s = _vp_signal(st, rule, cost)
             if s.direction == 0:
                 continue
             moves = {}
@@ -1304,10 +1402,11 @@ def replay_signals(rd, rule, entry_start="09:30", entry_end="14:30", horizons=(1
     return out
 
 
-def replay_stats(trades, cost, replay_days):
-    """Net of `cost` points a trade: n, win rate, average win / loss, payoff ratio (RR), expectancy and its
-    standard error, total, and the totals of the first and second half of the replayed days."""
-    net = np.array([t.points - cost for t in trades], dtype=float)
+def pnl_stats(entry_times, net, replay_days):
+    """n, win rate, average win / loss, payoff ratio (RR), expectancy and its standard error, total, and the
+    totals of the first and second half of the replayed days, of trades entered at `entry_times` that made
+    `net` each (points or rupees, after costs)."""
+    net = np.asarray(net, dtype=float)
     nan = float("nan")
     out = {"n": len(net), "win": nan, "avg_win": nan, "avg_loss": nan, "rr": nan, "exp": nan, "se": nan,
            "total": 0.0, "half1": 0.0, "half2": 0.0}
@@ -1323,10 +1422,15 @@ def replay_stats(trades, cost, replay_days):
     out["se"] = float(net.std(ddof=1) / math.sqrt(len(net))) if len(net) > 1 else nan
     out["total"] = float(net.sum())
     split = replay_days[len(replay_days) // 2] if replay_days else None
-    for t, x in zip(trades, net):
-        first_half = split is not None and int(vp_days([t.entry_ts])[0]) < split
+    for ts, x in zip(entry_times, net):
+        first_half = split is not None and int(vp_days([ts])[0]) < split
         out["half1" if first_half else "half2"] += float(x)
     return out
+
+
+def replay_stats(trades, cost, replay_days):
+    """pnl_stats of replayed trades in futures points, net of `cost` points a trade."""
+    return pnl_stats([t.entry_ts for t in trades], [t.points - cost for t in trades], replay_days)
 
 
 def replay_grid_rules(base):
@@ -1361,19 +1465,321 @@ def replay_grid_rules(base):
         add("scalp: target 1.5 / stop 1.0 ATR, 20 min", target_atr=1.5, stop_atr=1.0, time_stop=20)
         add("scalp: target 2.0 / stop 1.0 ATR, 30 min", target_atr=2.0, stop_atr=1.0, time_stop=30)
     add("flow exit %s" % ("off" if base.flow_exit else "on"), flow_exit=not base.flow_exit)
+    add("no OI filter" if base.oi_confirm else "OI must rise over 15 min", oi_confirm=not base.oi_confirm)
+    if base.max_vwap_atr > 0:
+        add("no stretch filter", max_vwap_atr=0.0)
+    for x in (1.5, 3.0):
+        add("at most %.1f ATR past VWAP" % x, max_vwap_atr=x)
+    if base.max_cost_atr > 0:
+        add("no cost filter", max_cost_atr=0.0)
+    for x in (0.15, 0.25):
+        add("costs at most %.2f ATR" % x, max_cost_atr=x)
     return rules
 
 
 def vpin_replay(df, sessions, entry_start="09:30", entry_end="14:30", square_off="15:15", cooldown=1,
                 max_entries=2, flow_exit=True, cdf_min=0.80, flow_min=0.15, horizons=(15, 30, 60), rule=None,
-                atr_period=14, **vpin_kw):
+                atr_period=14, cost=0.0, **vpin_kw):
     """Replay S5 over the last `sessions` sessions of 1-minute futures bars (see replay_rule), with the
     given thresholds and flow exit, or with `rule`. Returns (trades, signals, replayed IST day numbers)."""
     rd = vpin_states(df, sessions, atr_period, **vpin_kw)
     if rule is None:
         rule = ReplayRule("S5", cdf_min, flow_min, flow_exit=flow_exit)
-    return (replay_rule(rd, rule, entry_start, entry_end, square_off, cooldown, max_entries),
-            replay_signals(rd, rule, entry_start, entry_end, horizons), rd.replay_days)
+    return (replay_rule(rd, rule, entry_start, entry_end, square_off, cooldown, max_entries, cost),
+            replay_signals(rd, rule, entry_start, entry_end, horizons, cost), rd.replay_days)
+
+
+# --------------------------------------------------------------------------- #
+# replayed trades on real option prices (VPIN_REPLAY_OPTIONS)
+# --------------------------------------------------------------------------- #
+@dataclass
+class OptionFill:
+    side: str                          # CE / PE
+    expiry: object                     # date
+    strike: float
+    source: str                        # "expired" (expired-options data) or "listed" (intraday data by security id)
+    entry: float                       # option prices, slippage included
+    exit: float
+    qty: int
+    charges: float                     # Rs, round trip
+    code: int = 1                      # rank of the expiry from the trade's day (1 = nearest)
+
+    @property
+    def gross(self):
+        return (self.exit - self.entry) * self.qty
+
+    @property
+    def net(self):
+        return self.gross - self.charges
+
+
+def _op_bar(ser, m, exact=False, back=180):
+    """Index of the bar of `ser` that starts at `m`, else (unless `exact`) of the last bar up to `back` seconds
+    before it; -1 if there is none."""
+    ts = ser["ts"]
+    k = int(np.searchsorted(ts, int(m), side="right")) - 1
+    if k < 0:
+        return -1
+    if int(ts[k]) == int(m):
+        return k
+    return -1 if exact or int(m) - int(ts[k]) > back else k
+
+
+def implied_days(premium, spot, strike, iv_pct, call=True):
+    """Days to expiry that make an option worth `premium` at this implied volatility (Bachelier, no rates). Used to
+    check which expiry a series of the expired-options data really belongs to."""
+    p, s0, k, iv = _vp_num(premium), _vp_num(spot), _vp_num(strike), _vp_num(iv_pct)
+    sd_year = s0 * iv / 100.0
+    x = (s0 - k) if call else (k - s0)
+    if not (p > 0 and sd_year > 0 and math.isfinite(x)):
+        return float("nan")
+    if p <= max(x, 0.0):
+        return 0.0
+
+    def value(t):
+        sd = sd_year * math.sqrt(t)
+        d = x / sd
+        return x * 0.5 * (1.0 + math.erf(d / _VP_SQRT2)) + sd * math.exp(-0.5 * d * d) / math.sqrt(2.0 * math.pi)
+
+    lo, hi = 1e-8, 2.0
+    if value(hi) < p:
+        return float("nan")
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if value(mid) < p:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi) * 365.0
+
+
+def expiry_code_verdict(checks, flag):
+    """(median of implied minus assumed days to expiry, number of checks, ok) over OptionReplay.checks. ok is False
+    when the premiums sit about an expiry away from the contracts assumed: Dhan's expiry codes are mapped wrongly."""
+    gaps = []
+    for c in checks:
+        left = (epoch_from_ist(at(c[8], "15:30")) - c[3]) / 86400.0
+        if math.isfinite(c[9]):
+            gaps.append(c[9] - left)
+    if not gaps:
+        return float("nan"), 0, True
+    med = float(np.median(gaps))
+    return med, len(gaps), abs(med) <= (3.5 if flag == "WEEK" else 10.0)
+
+
+class OptionReplay:
+    """Prices replayed futures trades on the option the strategy would have bought, from Dhan's 1-minute option
+    bars, so the replay shows rupees after time decay, the option's real delta, spread and charges.
+
+    Contract: the nearest expiry at least `min_days` calendar days after the trade's day (1 = never the one that
+    expires that day, as live), strike = ATM at the entry (closest to the index; ties: the lower strike) moved
+    `offset` strikes in the money (CE lower, PE higher). An expired contract comes from the expired-options
+    (rolling) data, whose series are relative to each minute's ATM ("ATM", "ATM+1", ...): the strike is followed
+    across those labels, and which way "+1" points is learnt from the data. A contract still listed comes from
+    the intraday data of its security id.
+
+    Prices: entry = the option's close in the 1-minute bar whose futures close was the entry; exit = the option's
+    close, open, or (for a target / stop level inside a bar) the same fraction of its range as the level was of
+    the futures bar's range. `slip_pct` % of the premium per side (at least 2 ticks) is added against the trade;
+    `charges(buy_value, sell_value)` gives the round-trip charges in rupees.
+
+    Fetchers, each returning (series or None, short reason): rolling(day, flag, code, label, side),
+    listed(expiry, strike, side) and index(); strikes(expiry, side) lists the listed strikes. A series is a dict
+    of numpy arrays: ts (bar start, epoch seconds, ascending), open, high, low, close, strike."""
+
+    def __init__(self, rd, expiries, flag, step, today, qty, rolling, listed, index, strikes, charges, slip_pct=0.2,
+                 tick=0.05, max_calls=1500, progress=None):
+        self.rd = rd
+        self.expiries = sorted(expiries)
+        self.flag = flag
+        self.step = float(step)
+        self.today = today
+        self.qty = int(qty)
+        self.fetch_rolling, self.fetch_listed, self.fetch_index = rolling, listed, index
+        self.strikes = strikes
+        self.charges = charges
+        self.slip_pct = float(slip_pct)
+        self.tick = float(tick)
+        self.max_calls = int(max_calls)
+        self.progress = progress
+        self.calls = 0
+        self.sign = {"CE": 0, "PE": 0}       # +1: "ATM+1" is the next higher strike, -1: the next lower, 0: not known
+        self.checks = []                     # (day, code, side, bar, strike, premium, iv, spot, expiry, implied days)
+        self._cache = {}
+
+    # ------------------------------------------------------------ data
+    def _fetch(self, key, fn, *args):
+        if key in self._cache:
+            return self._cache[key]
+        if self.calls >= self.max_calls:
+            return None, "option-data call limit reached"
+        self.calls += 1
+        try:
+            ser, why = fn(*args)
+        except Exception as e:  # a fetcher bug or a malformed answer must not end the replay
+            ser, why = None, "error %s" % type(e).__name__
+        if ser is not None and not len(ser.get("ts", ())):
+            ser, why = None, "no bars"
+        self._cache[key] = (ser, why if ser is None else "")
+        if self.progress is not None and self.calls % 50 == 0:
+            self.progress(self.calls)
+        return self._cache[key]
+
+    def _rolling(self, day, code, label, side):
+        ser, why = self._fetch(("roll", day, code, label, side), self.fetch_rolling, day, self.flag, code, label, side)
+        if ser is not None and label == "ATM" and ("chk", day, code, side) not in self._cache:
+            self._cache[("chk", day, code, side)] = True
+            self._check(ser, day, code, side)
+        return ser, why
+
+    def _check(self, ser, day, code, side):
+        """Record, for a few series (expiry days first), the expiry their prices imply next to the one assumed."""
+        exp_day = day in self.expiries
+        if len(self.checks) >= 6 or (not exp_day and len(self.checks) >= 3):
+            return
+        upcoming = [e for e in self.expiries if e >= day]
+        if len(upcoming) < code or "iv" not in ser or "spot" not in ser:
+            return
+        for k in range(len(ser["ts"])):
+            if vp_hhmm(ser["ts"][k]) < "09:30":
+                continue
+            days = implied_days(ser["close"][k], ser["spot"][k], ser["strike"][k], ser["iv"][k], side == "CE")
+            if math.isfinite(days):
+                self.checks.append((day, code, side, int(ser["ts"][k]), float(ser["strike"][k]),
+                                    float(ser["close"][k]), float(ser["iv"][k]), float(ser["spot"][k]),
+                                    upcoming[code - 1], days))
+                return
+
+    def _rolling_bar(self, day, code, side, strike, m, exact):
+        """(series, index, reason) of strike `strike` at minute `m` in the expired-options data."""
+        atm, why = self._rolling(day, code, "ATM", side)
+        if atm is None:
+            return None, -1, why
+        ka = _op_bar(atm, m)
+        if ka < 0:
+            return None, -1, "no option bar"
+        ref = float(atm["strike"][ka])
+        if abs(ref - strike) < 1e-6:
+            k = _op_bar(atm, m, exact)
+            return (atm, k, "") if k >= 0 else (None, -1, "no option bar")
+        j = int(round((strike - ref) / self.step)) if self.step > 0 else 0
+        if j == 0 or abs(j) > (10 if code == 1 else 3):
+            return None, -1, "strike outside the data's ATM range"
+        for s in ([self.sign[side]] if self.sign[side] else [1, -1]):
+            ser, why = self._rolling(day, code, "ATM%+d" % (j * s), side)
+            if ser is None:
+                continue
+            k = _op_bar(ser, m, exact)
+            if k >= 0 and abs(float(ser["strike"][k]) - strike) < 1e-6:
+                self.sign[side] = s
+                return ser, k, ""
+        return None, -1, why if ser is None else "strike not found in the data"
+
+    def _listed_bar(self, expiry, side, strike, m, exact):
+        ser, why = self._fetch(("list", expiry, strike, side), self.fetch_listed, expiry, strike, side)
+        if ser is None:
+            return None, -1, why
+        k = _op_bar(ser, m, exact)
+        return (ser, k, "") if k >= 0 else (None, -1, "no option bar")
+
+    def spot(self, m):
+        ser, _ = self._fetch(("index",), self.fetch_index)
+        if ser is None:
+            return float("nan")
+        k = _op_bar(ser, m)
+        return float(ser["close"][k]) if k >= 0 else float("nan")
+
+    # ----------------------------------------------------------- pricing
+    def contract(self, day, side, offset=0, min_days=1, m0=None):
+        """(expiry, code, strike or None, source, reason) of the option bought on `day` (strike: listed ones only)."""
+        exp, code = expiry_for(self.expiries, day, min_days)
+        if exp is None:
+            return None, 0, None, "", "no expiry far enough"
+        if exp < self.today:
+            return exp, code, None, "expired", "" if code <= 3 else "expiry beyond the data's far one"
+        ks = self.strikes(exp, side) or []
+        if not ks:
+            return exp, code, None, "listed", "contract not in the instrument master"
+        spot = self.spot(m0)
+        if not spot > 0:
+            return exp, code, None, "listed", "no index price"
+        i = min(range(len(ks)), key=lambda n: (abs(ks[n] - spot), ks[n]))
+        far = abs(ks[i] - spot) > max(self.step, 1e-9) + 1e-9         # the listed strikes do not reach the index
+        i += -int(offset) if side == "CE" else int(offset)
+        if far or not 0 <= i < len(ks):
+            return exp, code, None, "listed", "strike outside the listed range"
+        return exp, code, float(ks[i]), "listed", ""
+
+    def price(self, trade, offset=0, min_days=1):
+        """(OptionFill or None, reason) for one replayed trade."""
+        side = "CE" if trade.direction > 0 else "PE"
+        day = ist_from_epoch(trade.entry_ts).date()
+        m0 = int(trade.entry_bar) if trade.entry_bar else int(trade.entry_ts) - _VP_BAR
+        exp, code, strike, source, why = self.contract(day, side, offset, min_days, m0)
+        if why:
+            return None, why
+        if source == "expired":
+            atm, why = self._rolling(day, code, "ATM", side)
+            if atm is None:
+                return None, why
+            k = _op_bar(atm, m0)
+            if k < 0:
+                return None, "no option bar"
+            strike = float(atm["strike"][k]) + (-int(offset) if side == "CE" else int(offset)) * self.step
+
+            def bar(m, exact):
+                return self._rolling_bar(day, code, side, strike, m, exact)
+        else:
+            def bar(m, exact):
+                return self._listed_bar(exp, side, strike, m, exact)
+        ser, k, why = bar(m0, False)
+        if ser is None:
+            return None, why
+        raw_in = float(ser["close"][k])
+        raw_out, why = self._exit_price(trade, bar)
+        if not (raw_in > 0 and raw_out > 0):
+            return None, why or "no option price"
+        entry = raw_in + max(2 * self.tick, raw_in * self.slip_pct / 100.0)
+        out = max(self.tick, raw_out - max(2 * self.tick, raw_out * self.slip_pct / 100.0))
+        return OptionFill(side, exp, strike, source, entry, out, self.qty,
+                          float(self.charges(entry * self.qty, out * self.qty)), code), ""
+
+    def _exit_price(self, trade, bar):
+        m = int(trade.exit_bar) if trade.exit_bar else int(trade.exit_ts) - _VP_BAR
+        if trade.exit_at in ("open", "level"):
+            ser, k, _ = bar(m, True)
+            if ser is not None:
+                o, h, lo = float(ser["open"][k]), float(ser["high"][k]), float(ser["low"][k])
+                if trade.exit_at == "open":
+                    return o, ""
+                i = int(np.searchsorted(self.rd.starts, m, side="left"))
+                if i < len(self.rd.starts) and int(self.rd.starts[i]) == m:
+                    fh, fl = float(self.rd.highs[i]), float(self.rd.lows[i])
+                    f = 0.5 if fh <= fl else min(1.0, max(0.0, (float(trade.exit) - fl) / (fh - fl)))
+                    return lo + (f if trade.direction > 0 else 1.0 - f) * (h - lo), ""
+        ser, k, why = bar(m, False)
+        if ser is None:
+            return float("nan"), why
+        return float(ser["close"][k]), ""
+
+    def price_all(self, trades, offset=0, min_days=1):
+        """[(OptionFill or None, reason)] for `trades`."""
+        return [self.price(t, offset, min_days) for t in trades]
+
+
+def option_stats(trades, fills, replay_days):
+    """pnl_stats in rupees of the trades that could be priced on the option."""
+    got = [(t, f) for t, (f, _) in zip(trades, fills) if f is not None]
+    return pnl_stats([t.entry_ts for t, _ in got], [f.net for _, f in got], replay_days)
+
+
+def option_reasons(fills):
+    """{reason: count} of the trades that could not be priced."""
+    out = {}
+    for f, why in fills:
+        if f is None:
+            out[why or "unknown"] = out.get(why or "unknown", 0) + 1
+    return out
 
 
 # =============================================================================
@@ -1654,6 +2060,18 @@ class Broker:
         return self.call("data", self.dhan.intraday_minute_data, str(security_id), segment, instrument,
                          from_date, to_date, interval=int(interval), oi=bool(oi))
 
+    def rolling_option(self, under_id, expiry_flag, expiry_code, strike, option_type, from_date, to_date, interval=1):
+        """Expired options data (/charts/rollingoption): 1-minute bars of the option `strike` ("ATM", "ATM+1", ...)
+        of the underlying's `expiry_code` (1 near, 2 next, 3 far) WEEK / MONTH expiry; option_type CALL / PUT.
+        One day per call."""
+        try:
+            fn = self.dhan.expired_options_data
+        except AttributeError:
+            return ApiResult(False, kind="input", message="this dhanhq version has no expired_options_data")
+        return self.call("data", fn, str(under_id), "NSE_FNO", "OPTIDX", expiry_flag, int(expiry_code), strike,
+                         option_type, ["open", "high", "low", "close", "iv", "spot", "strike"], from_date, to_date,
+                         interval=int(interval))
+
     def expiry_list(self, under_id, under_segment):
         return self.call("chain", self.dhan.expiry_list, int(under_id), under_segment)
 
@@ -1898,6 +2316,17 @@ class InstrumentMaster:
             return None
         return self._contract(rows.iloc[0], underlying)
 
+    def option_expiries(self, underlying):
+        """Expiry dates of the underlying's listed options, oldest first."""
+        rows = self.df[(self.df["INSTRUMENT"] == "OPTIDX") & (self.df["UNDERLYING_SYMBOL"] == underlying)]
+        return sorted({d for d in rows["_expiry"] if pd.notna(d) and d.year > 1900})
+
+    def option_strikes(self, underlying, expiry, option_type):
+        """Listed strikes of one expiry and option type, ascending."""
+        rows = self.df[(self.df["INSTRUMENT"] == "OPTIDX") & (self.df["UNDERLYING_SYMBOL"] == underlying)
+                       & (self.df["_expiry"] == expiry) & (self.df["OPTION_TYPE"] == option_type)]
+        return sorted({float(s) for s in rows["_strike"] if pd.notna(s)})
+
 
 # --------------------------------------------------------------------------- #
 # candles
@@ -2049,22 +2478,160 @@ def fetch_history(broker, contract, instrument, days_back, today, now_ts, oi, in
     return parse_intraday(r.data, now_ts=now_ts, closed_only=True, bar_seconds=60 * int(interval)), r
 
 
+def bars_dict(df, strike=0.0):
+    """Candles (parse_intraday) as the dict of arrays the option replay uses: ts, open, high, low, close, strike."""
+    if df is None or not len(df):
+        return None
+    out = {"ts": df.index.to_numpy(dtype=np.int64)}
+    for k in ("open", "high", "low", "close"):
+        out[k] = df[k].to_numpy(dtype=float)
+    out["strike"] = np.full(len(df), float(strike))
+    return out
+
+
+def parse_rolling(payload, side):
+    """One leg ("CE" / "PE") of a /charts/rollingoption (expired options) answer -> dict of numpy arrays, oldest
+    first: ts (bar start, UTC epoch seconds), open, high, low, close, strike, iv, spot. None when empty."""
+    d = payload
+    if isinstance(d, dict) and isinstance(d.get("data"), dict):
+        d = d["data"]
+    leg = d.get("ce" if side == "CE" else "pe") if isinstance(d, dict) else None
+    if not isinstance(leg, dict) or not leg.get("timestamp"):
+        return None
+    n = len(leg["timestamp"])
+
+    def col(name):
+        v = leg.get(name)
+        if not isinstance(v, list) or len(v) != n:
+            return np.full(n, np.nan)
+        return pd.to_numeric(pd.Series(v), errors="coerce").to_numpy(dtype=float)
+
+    ts = np.array([int(float(t)) for t in leg["timestamp"]], dtype=np.int64)
+    ts = ts - epoch_shift(ts)
+    out = {k: col(k) for k in ("open", "high", "low", "close", "strike", "iv", "spot")}
+    c = out["close"]
+    ok = np.isfinite(c) & (c > 0) & np.isfinite(out["strike"])
+    order = np.argsort(ts[ok], kind="stable")
+    res = {"ts": ts[ok][order]}
+    for k, v in out.items():
+        res[k] = v[ok][order]
+    c = res["close"]
+    res["open"] = np.where(np.isfinite(res["open"]) & (res["open"] > 0), res["open"], c)
+    res["high"] = np.fmax(np.fmax(res["high"], res["open"]), c)
+    res["low"] = np.fmin(np.fmin(res["low"], res["open"]), c)
+    return res if len(res["ts"]) else None
+
+
 # --------------------------------------------------------------------------- #
 # option selection
 # --------------------------------------------------------------------------- #
-def choose_expiry(expiries, today):
-    """Nearest expiry; on that expiry's own day use the next one."""
+def choose_expiry(expiries, today, min_days=1):
+    """Nearest expiry at least `min_days` (>= 1) calendar days away: on an expiry's own day, the next one."""
     ds = []
     for e in expiries or []:
         try:
             ds.append(date.fromisoformat(str(e)[:10]))
         except ValueError:
             continue
-    ds = sorted(d for d in ds if d >= today)
-    for d in ds:
-        if d > today:
+    for d in sorted(ds):
+        if (d - today).days >= max(1, int(min_days)):
             return d
     return None
+
+
+def expiry_for(expiries, day, min_days=1):
+    """(expiry, rank) of the option bought on `day`: the nearest expiry at least `min_days` (>= 1) calendar days
+    after it, and its rank among the expiries on or after `day` (1 = the nearest; the expired-options data's
+    expiryCode). (None, 0) if there is none."""
+    upcoming = sorted(e for e in expiries if e >= day)
+    for k, e in enumerate(upcoming):
+        if (e - day).days >= max(1, int(min_days)):
+            return e, k + 1
+    return None, 0
+
+
+def expiry_pattern(dates):
+    """("WEEK" or "MONTH", weekday) of an underlying's option expiries: WEEK when its nearest ones are at most
+    8 days apart; the weekday is the most common one (ties: the later day, as holidays move expiries earlier)."""
+    ds = sorted(set(dates))
+    gaps = [(b - a).days for a, b in zip(ds[:4], ds[1:4])]
+    kind = "WEEK" if any(g <= 8 for g in gaps) else "MONTH"
+    count = {}
+    for d in ds[:8]:
+        count[d.weekday()] = count.get(d.weekday(), 0) + 1
+    return kind, (max(count, key=lambda w: (count[w], w)) if count else 1)
+
+
+def past_expiries(kind, weekday, first, last, cal):
+    """Expiry dates from `first` to `last`: every week's `weekday` (WEEK) or the last `weekday` of each month
+    (MONTH), moved back to the previous trading day when that day is a holiday."""
+    nominal = []
+    if kind == "WEEK":
+        d = first - timedelta(days=(first.weekday() - weekday) % 7)
+        while d <= last + timedelta(days=7):
+            nominal.append(d)
+            d += timedelta(days=7)
+    else:
+        y, m = first.year, first.month
+        while date(y, m, 1) <= last:
+            nxt = date(y + (m == 12), m % 12 + 1, 1)
+            d = nxt - timedelta(days=1)
+            nominal.append(d - timedelta(days=(d.weekday() - weekday) % 7))
+            y, m = nxt.year, nxt.month
+    out = set()
+    for d in nominal:
+        while not cal.is_trading_day(d):
+            d -= timedelta(days=1)
+        if first <= d <= last:
+            out.add(d)
+    return sorted(out)
+
+
+def replay_expiries(listed, first, cal):
+    """(flag, expiries from `first` on) for replayed days: past expiries from the pattern of the listed ones
+    (expiry_pattern, past_expiries) before the first listed expiry, then the listed ones themselves."""
+    listed = sorted(set(listed))
+    if not listed:
+        return "WEEK", []
+    kind, wd = expiry_pattern(listed)
+    return kind, [d for d in past_expiries(kind, wd, first, listed[0], cal) if d < listed[0]] + listed
+
+
+def strike_step(strikes):
+    """The usual gap between listed strikes (the most common one; ties: the smaller)."""
+    s = sorted(set(float(x) for x in strikes))
+    count = {}
+    for a, b in zip(s, s[1:]):
+        g = round(b - a, 2)
+        if g > 0:
+            count[g] = count.get(g, 0) + 1
+    return float(max(count, key=lambda g: (count[g], -g))) if count else 0.0
+
+
+def pick_strike(chain, side, offset=0):
+    """From an option-chain payload: (spot, strike, leg dict) of the ATM strike (closest to spot; ties: the
+    lower) moved `offset` strikes in the money (CE: lower strikes, PE: higher). None if there is no such strike."""
+    if not isinstance(chain, dict):
+        return None
+    spot = float(chain.get("last_price") or 0)
+    oc = chain.get("oc") or {}
+    if spot <= 0 or not oc:
+        return None
+    rows = []
+    for k, v in oc.items():
+        try:
+            rows.append((float(k), v))
+        except (TypeError, ValueError):
+            continue
+    if not rows:
+        return None
+    rows.sort(key=lambda r: r[0])
+    i = min(range(len(rows)), key=lambda n: (abs(rows[n][0] - spot), rows[n][0]))
+    i += -int(offset) if side == "CE" else int(offset)
+    if not 0 <= i < len(rows):
+        return None
+    strike, v = rows[i]
+    return spot, strike, (v or {}).get("ce" if side == "CE" else "pe") or {}
 
 
 def pick_atm(chain):
@@ -4266,6 +4833,8 @@ class Strategy:
         self.use_kronos = "S4" in self.signals
         self.use_vpin = "S5" in self.signals
         self.scalp = bool(cfg.SCALP_MODE)
+        self.atr_filters = self.use_vpin and (float(cfg.VPIN_MAX_VWAP_ATR) > 0 or float(cfg.VPIN_MAX_COST_ATR) > 0)
+        self.filters = self.atr_filters or (self.use_vpin and bool(cfg.VPIN_OI_CONFIRM))
         self.pauses = pause_windows(cfg.ENTRY_PAUSE)          # ValueError on a malformed ENTRY_PAUSE
         self.om = None
         self.u = {}
@@ -4307,12 +4876,14 @@ class Strategy:
         log.info("Limits: loss cap Rs %.0f, max %d entries/day, %d open, entries %s-%s%s, square-off %s",
                  c.DAILY_LOSS_CAP, c.MAX_ENTRIES_PER_DAY, c.MAX_OPEN_POSITIONS, c.ENTRY_START, c.ENTRY_END,
                  self._pause_text(), c.SQUARE_OFF_TIME)
+        log.info("Options: %s, nearest expiry at least %d day%s away", self._strike_text(),
+                 max(1, int(c.OPTION_MIN_DAYS_TO_EXPIRY)), "" if max(1, int(c.OPTION_MIN_DAYS_TO_EXPIRY)) == 1 else "s")
         if self.use_vpin:
             log.info("VPIN: %d buckets/day, window %d buckets; trade when VPIN pct >= %.0f and net flow of the last "
-                     "%d buckets >= %.2f either way%s; flow exit %s", c.VPIN_BUCKETS_PER_DAY, c.VPIN_WINDOW_BUCKETS,
+                     "%d buckets >= %.2f either way%s%s; flow exit %s", c.VPIN_BUCKETS_PER_DAY, c.VPIN_WINDOW_BUCKETS,
                      c.VPIN_CDF_MIN * 100, c.VPIN_FLOW_BUCKETS, c.VPIN_FLOW_MIN,
                      ", CE only above the futures VWAP and PE only below" if c.VPIN_VWAP_FILTER else "",
-                     "on" if c.VPIN_EXIT_ON_FLOW_FLIP else "off")
+                     self._filter_text(), "on" if c.VPIN_EXIT_ON_FLOW_FLIP else "off")
         if self.scalp:
             log.info("Scalp exits: %s; the option's exchange stop (%.0f%% of premium) stays as the backstop",
                      self._scalp_text(), c.SL_PCT)
@@ -4368,6 +4939,20 @@ class Strategy:
 
     def _pause_text(self):
         return " (paused %s)" % ", ".join("%s-%s" % w for w in self.pauses) if self.pauses else ""
+
+    def _strike_text(self, offset=None):
+        n = int(self.cfg.OPTION_STRIKE_OFFSET if offset is None else offset)
+        return "ATM strike" if n == 0 else "%d strike%s in the money" % (n, "" if n == 1 else "s")
+
+    def _filter_text(self):
+        c, parts = self.cfg, []
+        if c.VPIN_OI_CONFIRM:
+            parts.append("futures OI up over 15 min")
+        if float(c.VPIN_MAX_VWAP_ATR) > 0:
+            parts.append("at most %g ATR past VWAP" % float(c.VPIN_MAX_VWAP_ATR))
+        if float(c.VPIN_MAX_COST_ATR) > 0:
+            parts.append("costs at most %g ATR" % float(c.VPIN_MAX_COST_ATR))
+        return ", entry filters: " + ", ".join(parts) if parts else ""
 
     def _scalp_text(self):
         c = self.cfg
@@ -4444,29 +5029,37 @@ class Strategy:
 
     # ------------------------------------------------------------------ VPIN replay
     def replay_rule_from_config(self):
-        """The trading rule the replay applies: these settings (S5 thresholds, VWAP filter, pause, scalp exits)."""
+        """The trading rule the replay applies: these settings (S5 thresholds, VWAP filter, pause, scalp exits,
+        entry filters)."""
         c = self.cfg
         on = self.scalp
         return ReplayRule("your settings", float(c.VPIN_CDF_MIN), float(c.VPIN_FLOW_MIN), bool(c.VPIN_VWAP_FILTER),
                           tuple(self.pauses), float(c.SCALP_TARGET_ATR) if on else 0.0,
                           float(c.SCALP_STOP_ATR) if on else 0.0, float(c.SCALP_TIME_STOP_MINUTES) if on else 0,
-                          float(c.SCALP_BREAKEVEN_ATR) if on else 0.0, bool(c.VPIN_EXIT_ON_FLOW_FLIP))
+                          float(c.SCALP_BREAKEVEN_ATR) if on else 0.0, bool(c.VPIN_EXIT_ON_FLOW_FLIP),
+                          float(c.VPIN_MAX_VWAP_ATR), bool(c.VPIN_OI_CONFIRM), float(c.VPIN_MAX_COST_ATR))
 
     def replay_vpin(self):
         """VPIN_REPLAY_DAYS > 0: replay S5 with these settings over recent sessions of Dhan's 1-minute futures
-        history (no feed, no orders), log each trade, a summary and a table of variations, then stop."""
+        history (no feed, no orders), log each trade, a summary and a table of variations, price the trades on the
+        options themselves (VPIN_REPLAY_OPTIONS), then stop."""
         c = self.cfg
         n = max(1, min(45, int(c.VPIN_REPLAY_DAYS)))
         base = self.replay_rule_from_config()
+        off, md = int(c.OPTION_STRIKE_OFFSET), max(1, int(c.OPTION_MIN_DAYS_TO_EXPIRY))
         log.info("=" * 78)
         log.info("%s | VPIN REPLAY of the last %d sessions | %s | no orders, no live feed", c.STRATEGY_NAME, n,
                  self.today)
         log.info("Rules: entries %s-%s%s, max %d a day, %d candle cooldown, VPIN pct >= %.0f and net flow of the "
-                 "last %d buckets >= %.2f%s, flow exit %s, %s, square-off %s", c.ENTRY_START, c.ENTRY_END,
+                 "last %d buckets >= %.2f%s%s, flow exit %s, %s, square-off %s", c.ENTRY_START, c.ENTRY_END,
                  self._pause_text(), c.MAX_ENTRIES_PER_DAY, c.COOLDOWN_CANDLES_AFTER_EXIT, c.VPIN_CDF_MIN * 100,
                  c.VPIN_FLOW_BUCKETS, c.VPIN_FLOW_MIN, ", VWAP filter" if base.vwap_filter else "",
-                 "on" if c.VPIN_EXIT_ON_FLOW_FLIP else "off",
+                 self._filter_text(), "on" if c.VPIN_EXIT_ON_FLOW_FLIP else "off",
                  "scalp exits: " + self._scalp_text() if self.scalp else "no scalp exits", c.SQUARE_OFF_TIME)
+        if c.VPIN_REPLAY_OPTIONS:
+            log.info("Options: %s, nearest expiry at least %d day%s away; every trade is also priced on that option "
+                     "(slippage %.2f%% of premium a side, at most %d option-data calls)", self._strike_text(), md,
+                     "" if md == 1 else "s", float(c.VPIN_REPLAY_SLIPPAGE_PCT), int(c.VPIN_REPLAY_OPTION_CALLS))
         if not self.client_id or not self.token:
             log.critical("CLIENT_ID / ACCESS_TOKEN not available. Stopping.")
             return False
@@ -4481,39 +5074,46 @@ class Strategy:
         charges = ChargeModel(c)
         for name in c.UNDERLYINGS:
             fut = self.master.futures(name, self.today, c.FUT_ROLL_ON_EXPIRY_DAY)
-            df, r = fetch_history(self.broker, fut, "FUTIDX", days_back, self.today, self.clock.ts(), oi=False,
+            df, r = fetch_history(self.broker, fut, "FUTIDX", days_back, self.today, self.clock.ts(), oi=True,
                                     interval=1)
             if df is None or not len(df):
                 log.error("REPLAY %s: no 1-minute futures history (%s)", name, r.short() if r is not None else "-")
                 continue
             t0 = time.time()
+            qty = fut.lot_size * int(c.LOTS)
+            per = charges.round_trip(100.0 * qty, 100.0 * qty)
+            price = float(df["close"].iloc[-1])
+            cost = cost_points(per, qty, price)
             rd = vpin_states(df, n, int(c.SCALP_ATR_PERIOD), **kw)
-            trades = replay_rule(rd, base, *session)
-            sigs = replay_signals(rd, base, c.ENTRY_START, c.ENTRY_END)
+            trades = replay_rule(rd, base, *session, cost=cost)
+            sigs = replay_signals(rd, base, c.ENTRY_START, c.ENTRY_END, cost=cost)
             days = rd.replay_days
             label = [ist_from_epoch(d * 86400).strftime("%Y-%m-%d") for d in days]
             log.info("REPLAY %s %s: %d one-minute bars, sessions %s .. %s (%d), computed in %.1fs", name, fut.symbol,
                      len(df), label[0] if label else "-", label[-1] if label else "-", len(days), time.time() - t0)
+            opt = self.option_replay(name, rd, qty, charges) if c.VPIN_REPLAY_OPTIONS else None
+            fills = opt.price_all(trades, off, md) if opt is not None else [(None, "")] * len(trades)
             at_entry = {sg[0]: sg for sg in sigs}
-            for t in trades:
+            for t, (f, why) in zip(trades, fills):
                 sg = at_entry.get(t.entry_ts)
-                log.info("REPLAY %s %s %s in %s @ %.2f -> out %s @ %.2f (%s) | %+.1f pts | at entry VPIN pct %s flow %s%s",
+                log.info("REPLAY %s %s %s in %s @ %.2f -> out %s @ %.2f (%s) | %+.1f pts | at entry VPIN pct %s flow %s%s%s",
                          name, ist_from_epoch(t.entry_ts).strftime("%Y-%m-%d"), "CE" if t.direction > 0 else "PE",
                          vp_hhmm(t.entry_ts), t.entry, vp_hhmm(t.exit_ts), t.exit, t.reason, t.points,
                          fmt(sg[2] * 100, 0) if sg else "-", fmt(sg[3]) if sg else "-",
-                         " ATR %.2f" % t.plan.atr if t.plan is not None and math.isfinite(t.plan.atr) else "")
-            lot = fut.lot_size
-            per = charges.round_trip(100.0 * lot, 100.0 * lot)
+                         " ATR %.2f" % t.plan.atr if t.plan is not None and math.isfinite(t.plan.atr) else "",
+                         self._fill_text(f, why) if opt is not None else "")
             pts = [t.points for t in trades]
             if pts:
                 won = sum(1 for x in pts if x > 0)
-                gross = 0.5 * sum(pts) * lot
+                gross = 0.5 * sum(pts) * qty
                 log.info("REPLAY %s result: %d trade%s, %d won (%.0f%%), net %+.1f futures pts (avg %+.1f, best %+.1f, "
                          "worst %+.1f)", name, len(pts), "" if len(pts) == 1 else "s", won, 100.0 * won / len(pts),
                          sum(pts), sum(pts) / len(pts), max(pts), min(pts))
                 log.info("REPLAY %s rough option P&L: %+.1f pts x 0.5 delta x %d qty = Rs %+.0f before option decay, "
-                         "less est. charges Rs %.0f (Rs %.0f a trade) = Rs %+.0f", name, sum(pts), lot, gross,
+                         "less est. charges Rs %.0f (Rs %.0f a trade) = Rs %+.0f", name, sum(pts), qty, gross,
                          per * len(pts), per, gross - per * len(pts))
+                if opt is not None:
+                    self.log_option_result(name, trades, fills, days, qty)
             else:
                 log.info("REPLAY %s result: no trades", name)
             parts = []
@@ -4525,33 +5125,43 @@ class Strategy:
             log.info("REPLAY %s signals: %d in the entry window (CE %d / PE %d)%s", name, len(sigs),
                      sum(1 for sg in sigs if sg[1] > 0), sum(1 for sg in sigs if sg[1] < 0),
                      "; futures move in the signal's direction after " + ", ".join(parts) if parts else "")
-            self.replay_grid(name, rd, base, trades, session, per, lot, float(df["close"].iloc[-1]))
-        log.info("REPLAY done. Futures points only: the option's own stop, breakeven and trailing are not simulated. "
-                 "Set VPIN_REPLAY_DAYS = 0 to trade.")
+            rows = self.replay_grid(name, rd, base, trades, session, cost, per, qty, price)
+            if opt is not None:
+                if trades:
+                    self.replay_contracts(name, opt, trades, fills, days)
+                if rows:
+                    self.replay_optgrid(name, opt, rows, fills, days)
+                self.log_option_checks(name, opt)
+                if opt.calls:
+                    log.info("OPTIONS %s: %d option-data call%s", name, opt.calls, "" if opt.calls == 1 else "s")
+        log.info("REPLAY done. The option's own stop-loss, breakeven and trailing are not simulated (the futures "
+                 "exits decide). Set VPIN_REPLAY_DAYS = 0 to trade.")
         return True
 
-    def replay_grid(self, name, rd, base, base_trades, session, charges_per_trade, lot, price):
-        """One table row per variation of the settings (each changes one thing), net of an estimated cost."""
-        slip = 0.00004 * price                       # ~1 NIFTY point of spread + delay per round trip
-        cost = charges_per_trade / (0.5 * lot) + slip
+    def replay_grid(self, name, rd, base, base_trades, session, cost, charges_per_trade, qty, price):
+        """One table row per variation of the settings (each changes one thing), net of `cost` futures points a
+        trade. Returns [(rule, trades, stats)] (empty when no row has a trade)."""
+        slip = cost - charges_per_trade / (0.5 * qty)
         days = rd.replay_days
         log.info("GRID %s: %d sessions; net of %.1f futures pts a trade (charges Rs %.0f / (0.5 delta x %d qty) = %.1f, "
                  "+ %.1f slippage); each row changes one setting from yours", name, len(days), cost, charges_per_trade,
-                 lot, cost - slip, slip)
+                 qty, cost - slip, slip)
 
         def sg(x, nd=1):
             return "-" if x is None or not math.isfinite(x) else ("%+." + str(nd) + "f") % x
 
-        rows = [(rule, replay_stats(base_trades if rule is base else replay_rule(rd, rule, *session), cost, days))
-                for rule in replay_grid_rules(base)]
-        if not any(st["n"] for _, st in rows):
+        rows = []
+        for rule in replay_grid_rules(base):
+            tr = base_trades if rule is base else replay_rule(rd, rule, *session, cost=cost)
+            rows.append((rule, tr, replay_stats(tr, cost, days)))
+        if not any(st["n"] for _, _, st in rows):
             log.info("GRID %s: no trades under any of the %d variations", name, len(rows))
-            return
-        log.info("GRID %s | %-38s | trades | win%% | avg win | avg loss |  RR  | net/trade (SE) | net pts | 1st half | "
+            return []
+        log.info("GRID %s | %-40s | trades | win%% | avg win | avg loss |  RR  | net/trade (SE) | net pts | 1st half | "
                  "2nd half", name, "rule")
-        mine = rows[0][1]
-        for rule, st in rows:
-            log.info("GRID %s | %-38s | %6d | %4s | %7s | %8s | %4s | %14s | %7s | %8s | %8s", name, rule.name, st["n"],
+        mine = rows[0][2]
+        for rule, _, st in rows:
+            log.info("GRID %s | %-40s | %6d | %4s | %7s | %8s | %4s | %14s | %7s | %8s | %8s", name, rule.name, st["n"],
                      "-" if not st["n"] else "%.0f" % (100.0 * st["win"]), sg(st["avg_win"]), sg(st["avg_loss"]),
                      "-" if not math.isfinite(st["rr"]) else "%.2f" % st["rr"],
                      "%s (%s)" % (sg(st["exp"]), "-" if not math.isfinite(st["se"]) else "%.1f" % st["se"]),
@@ -4559,13 +5169,176 @@ class Strategy:
         if mine["n"]:
             log.info("GRID %s: your settings = %+.1f pts = about Rs %+.0f over %d sessions after costs (0.5 delta x %d "
                      "qty), before option decay. A row is only better if it wins in both halves and by more than a "
-                     "few SE.", name, mine["total"], mine["total"] * 0.5 * lot, len(days), lot)
+                     "few SE.", name, mine["total"], mine["total"] * 0.5 * qty, len(days), qty)
+        return rows
+
+    # -------------------------------------------------------- replay on option prices
+    def option_replay(self, name, rd, qty, charges):
+        """An OptionReplay for one underlying's replayed days (None, logged, when it cannot be set up)."""
+        c = self.cfg
+        listed = self.master.option_expiries(name)
+        if not rd.replay_days or not listed:
+            log.warning("OPTIONS %s: no %s; trades are not priced on options", name,
+                        "replayed sessions" if listed else "listed option expiries in the instrument master")
+            return None
+        spot_c = self.master.spot(name)
+        first = ist_from_epoch(rd.replay_days[0] * 86400).date()
+        flag, expiries = replay_expiries(listed, first, self.cal)
+        step = strike_step(self.master.option_strikes(name, listed[0], "CE"))
+        days_back = max(0, (self.today - first).days)
+
+        def why_not(r):
+            return "API %s %s" % (r.kind, r.code) if r is not None else "API error"
+
+        def rolling(day, flag_, code, strike, side):
+            r = self.broker.rolling_option(spot_c.security_id, flag_, code, strike, "CALL" if side == "CE" else "PUT",
+                                           day.isoformat(), (day + timedelta(days=1)).isoformat())
+            if not r.ok:
+                return None, why_not(r)
+            return parse_rolling(r.data, side), "no bars"
+
+        def listed_bars(expiry, strike, side):
+            con = self.master.option(name, expiry, strike, side)
+            if con is None:
+                return None, "contract not in the instrument master"
+            df, r = fetch_history(self.broker, con, "OPTIDX", days_back, self.today, self.clock.ts(), oi=False,
+                                    interval=1)
+            return (bars_dict(df, strike), "no bars") if df is not None else (None, why_not(r))
+
+        def index_bars():
+            df, r = fetch_history(self.broker, spot_c, "INDEX", days_back, self.today, self.clock.ts(), oi=False,
+                                    interval=1)
+            return (bars_dict(df), "no bars") if df is not None else (None, why_not(r))
+
+        def progress(calls):
+            log.info("OPTIONS %s: %d option-data calls so far", name, calls)
+
+        past = [str(e) for e in expiries if e < self.today]
+        log.info("OPTIONS %s: %s expiries, strikes every %g; past expiries assumed: %s; listed: %s", name, flag, step,
+                 ", ".join(past) if past else "none needed", ", ".join(str(e) for e in listed[:4]))
+        return OptionReplay(rd, expiries, flag, step, self.today, qty, rolling, listed_bars, index_bars,
+                            lambda expiry, side: self.master.option_strikes(name, expiry, side), charges.round_trip,
+                            float(c.VPIN_REPLAY_SLIPPAGE_PCT), 0.05,
+                            max(1, int(c.VPIN_REPLAY_OPTION_CALLS) // max(1, len(c.UNDERLYINGS))), progress)
+
+    @staticmethod
+    def _fill_text(f, why):
+        if f is None:
+            return " | option not priced (%s)" % (why or "-")
+        return " | option %s %g %s: %.2f -> %.2f, Rs %+.0f after Rs %.0f charges" % (
+            f.side, f.strike, f.expiry, f.entry, f.exit, f.net, f.charges)
+
+    @staticmethod
+    def _rs(x):
+        return "-" if x is None or not math.isfinite(x) else "%+.0f" % x
+
+    @staticmethod
+    def _rs_or_none(x):
+        return "none" if x is None or not math.isfinite(x) else "Rs %+.0f" % x
+
+    def log_option_result(self, name, trades, fills, days, qty):
+        st = option_stats(trades, fills, days)
+        why = option_reasons(fills)
+        log.info("REPLAY %s options: %d of %d trades priced on the option%s", name, st["n"], len(trades),
+                 " (not priced: %s)" % ", ".join("%s %d" % (w, k) for w, k in sorted(why.items(), key=lambda x: -x[1]))
+                 if why else "")
+        if not st["n"]:
+            return
+        got = [(t, f) for t, (f, _) in zip(trades, fills) if f is not None]
+        prem = sum(f.entry for _, f in got) / len(got)
+        log.info("REPLAY %s options: %d won (%.0f%%) after charges and slippage, net Rs %s = Rs %s a trade (SE %.0f); "
+                 "avg win %s, avg loss %s, RR %s; average premium paid %.2f", name,
+                 int(round(st["win"] * st["n"])), 100.0 * st["win"], self._rs(st["total"]), self._rs(st["exp"]),
+                 st["se"] if math.isfinite(st["se"]) else 0.0, self._rs_or_none(st["avg_win"]),
+                 self._rs_or_none(st["avg_loss"]),
+                 "-" if not math.isfinite(st["rr"]) else "%.2f" % st["rr"], prem)
+        est = sum(0.5 * t.points * f.qty - f.charges for t, f in got)
+        log.info("REPLAY %s options vs the futures estimate of the same %d trades (0.5 delta, same charges): Rs %s vs "
+                 "Rs %s; the difference (time decay, the option's real delta, slippage) is Rs %s = Rs %s a trade",
+                 name, len(got), self._rs(st["total"]), self._rs(est), self._rs(st["total"] - est),
+                 self._rs((st["total"] - est) / len(got)))
+
+    def replay_contracts(self, name, opt, trades, fills, days):
+        """The same trades on other strikes / expiries: what the option choice costs or saves."""
+        c = self.cfg
+        off, md = int(c.OPTION_STRIKE_OFFSET), max(1, int(c.OPTION_MIN_DAYS_TO_EXPIRY))
+
+        def label(o, m):
+            return "%s, expiry >= %d day%s" % ("ATM" if o == 0 else "%d ITM" % o, m, "" if m == 1 else "s")
+
+        rows, seen = [("yours: " + label(off, md), fills)], {(off, md)}
+        for o, m in ((0, md), (1, md), (2, md), (off, 3), (off, 7)):
+            if (o, m) not in seen:
+                seen.add((o, m))
+                rows.append((label(o, m), opt.price_all(trades, o, m)))
+        log.info("CONTRACT %s | %-30s | priced | win%% | avg win | avg loss |  RR  | Rs/trade (SE) |  net Rs | premium",
+                 name, "option bought")
+        for lab, fl in rows:
+            st = option_stats(trades, fl, days)
+            got = [f for f, _ in fl if f is not None]
+            log.info("CONTRACT %s | %-30s | %6s | %4s | %7s | %8s | %4s | %13s | %7s | %7s", name, lab,
+                     "%d/%d" % (st["n"], len(trades)), "-" if not st["n"] else "%.0f" % (100.0 * st["win"]),
+                     self._rs(st["avg_win"]), self._rs(st["avg_loss"]),
+                     "-" if not math.isfinite(st["rr"]) else "%.2f" % st["rr"],
+                     "%s (%s)" % (self._rs(st["exp"]), "-" if not math.isfinite(st["se"]) else "%.0f" % st["se"]),
+                     self._rs(st["total"]), "%.1f" % (sum(f.entry for f in got) / len(got)) if got else "-")
+        why = ["%s: %s" % (lab, ", ".join("%s %d" % (w, k) for w, k in sorted(r.items(), key=lambda x: -x[1])))
+               for lab, r in ((lab, option_reasons(fl)) for lab, fl in rows) if r]
+        if why:
+            log.info("CONTRACT %s not priced: %s", name, "; ".join(why))
+        log.info("CONTRACT %s: the same trades and exit times, only the option differs. In the money: more delta and "
+                 "less time value to lose, but a bigger premium at risk. A later expiry: slower decay, but less gamma. "
+                 "Either can have a wider spread. Compare rows with about the same number priced.", name)
+
+    def replay_optgrid(self, name, opt, rows, base_fills, days):
+        """The GRID rows again, in rupees on the option you trade (after charges and slippage)."""
+        c = self.cfg
+        off, md = int(c.OPTION_STRIKE_OFFSET), max(1, int(c.OPTION_MIN_DAYS_TO_EXPIRY))
+        log.info("OPTGRID %s | %-40s | priced | win%% | avg win | avg loss |  RR  | Rs/trade (SE) |  net Rs | 1st half | "
+                 "2nd half", name, "rule")
+        for k, (rule, tr, _) in enumerate(rows):
+            fl = base_fills if k == 0 else opt.price_all(tr, off, md)
+            st = option_stats(tr, fl, days)
+            log.info("OPTGRID %s | %-40s | %6s | %4s | %7s | %8s | %4s | %13s | %7s | %8s | %8s", name, rule.name,
+                     "%d/%d" % (st["n"], len(tr)), "-" if not st["n"] else "%.0f" % (100.0 * st["win"]),
+                     self._rs(st["avg_win"]), self._rs(st["avg_loss"]),
+                     "-" if not math.isfinite(st["rr"]) else "%.2f" % st["rr"],
+                     "%s (%s)" % (self._rs(st["exp"]), "-" if not math.isfinite(st["se"]) else "%.0f" % st["se"]),
+                     self._rs(st["total"]), self._rs(st["half1"]), self._rs(st["half2"]))
+        log.info("OPTGRID %s: rupees on %s, expiry >= %d day%s, after charges and slippage; trust a row only when "
+                 "nearly all its trades are priced and it wins in both halves.", name, self._strike_text(), md,
+                 "" if md == 1 else "s")
+
+    def log_option_checks(self, name, opt):
+        for day, code, side, ts, strike, prem, iv, spot, exp, days in opt.checks:
+            left = (epoch_from_ist(at(exp, "15:30")) - ts) / 86400.0
+            log.info("OPTCHECK %s %s %s %s expiry %d at %s: strike %g, premium %.2f, IV %.1f%%, spot %.2f -> about "
+                     "%.1f days to expiry implied; assumed %s (%.1f days)", name, day, opt.flag, side, code, vp_hhmm(ts),
+                     strike, prem, iv, spot, days, exp, left)
+        med, n, ok = expiry_code_verdict(opt.checks, opt.flag)
+        if not n:
+            return
+        if ok:
+            log.info("OPTCHECK %s: implied minus assumed days to expiry, median %+.1f over %d check%s: the expiry codes "
+                     "look right (weekends and holidays count, so a day or two either way is normal).", name, med, n,
+                     "" if n == 1 else "s")
+        else:
+            log.warning("OPTCHECK %s: the option prices imply about %.0f days %s expiry than the contracts assumed "
+                        "(median over %d check%s). Dhan's expiry codes do not match the replay's mapping (1 = the "
+                        "nearest expiry), so the option results above are for other contracts: do not use them, and "
+                        "send this log.", name, abs(med), "further from" if med > 0 else "nearer to", n,
+                        "" if n == 1 else "s")
 
     def load_expiries(self):
+        md = max(1, int(self.cfg.OPTION_MIN_DAYS_TO_EXPIRY))
         for us in self.u.values():
             r = self.broker.expiry_list(us.spot.security_id, "IDX_I")
             if r.ok:
-                us.expiry = choose_expiry(r.data, self.today)
+                us.expiry = choose_expiry(r.data, self.today, md)
+                if us.expiry is None:
+                    log.warning("%s option expiry: none at least %d day%s away (listed: %s)", us.name, md,
+                                "" if md == 1 else "s", ", ".join(str(x)[:10] for x in list(r.data or [])[:4]) or "none")
+                    continue
             log.info("%s option expiry: %s %s", us.name, us.expiry, "" if r.ok else r.short())
 
     # --------------------------------------------------------- restart rebuild
@@ -4915,13 +5688,19 @@ class Strategy:
         vwap = (fut or {}).get("atp") or session_vwap(us.fut_store, self.today)
         ev.s3 = s3_orderflow(fut, float(fclose[-1]), vwap, c.DELTA_MIN_FRACTION, c.IMBALANCE_BULL,
                                c.IMBALANCE_BEAR, c.MAX_FEED_GAP_SECONDS, c.MIN_DEPTH_SAMPLES)
+        if self.scalp or self.atr_filters:
+            us.atr = ev.atr = self._atr(us)
         if self.use_vpin:
             us.vpin = self.vpin_now(us, start + 300)
             ev.s5 = s5_vpin(us.vpin, c.VPIN_CDF_MIN, c.VPIN_FLOW_MIN)
             if c.VPIN_VWAP_FILTER:
                 ev.s5 = s5_vwap_filter(ev.s5, float(fclose[-1]), vwap)
-        if self.scalp:
-            us.atr = ev.atr = self._atr(us)
+            if self.filters:
+                qty = us.fut.lot_size * int(c.LOTS)
+                cost = cost_points(self.charges.round_trip(100.0 * qty, 100.0 * qty), max(1, qty), float(fclose[-1]))
+                ev.s5 = s5_entry_filters(ev.s5, float(fclose[-1]), vwap, ev.atr, self._oi_at(us, start),
+                                         self._oi_at(us, start - 900), cost, float(c.VPIN_MAX_VWAP_ATR),
+                                         bool(c.VPIN_OI_CONFIRM), float(c.VPIN_MAX_COST_ATR))
         for key, sig in (("s1", ev.s1), ("s2", ev.s2), ("s3", ev.s3), ("s5", ev.s5)):
             if sig.direction > 0:
                 us.counts[key + "+"] += 1
@@ -4938,6 +5717,17 @@ class Strategy:
         if ev.aligned:
             us.counts["aligned"] += 1
         return ev
+
+    @staticmethod
+    def _oi_at(us, start):
+        """Futures OI of the 5-minute candle that starts at `start` (its close), NaN if unknown."""
+        if not us.fut_store.has(start):
+            return float("nan")
+        try:
+            v = float(us.fut_store.df.at[int(start), "oi"])
+        except (TypeError, ValueError, KeyError):
+            return float("nan")
+        return v if math.isfinite(v) and v > 0 else float("nan")
 
     def _atr(self, us):
         """ATR(SCALP_ATR_PERIOD) of the futures' 5-minute candles, the last one included."""
@@ -5001,7 +5791,7 @@ class Strategy:
             vp = " | VPIN=%s pct=%s flow=%s S5=%+d(%s)" % (
                 fmt(v.get("vpin"), 3), fmt(cdf * 100 if cdf is not None else None, 0), fmt(v.get("flow")),
                 ev.s5.direction, ev.s5.reason)
-        if self.scalp:
+        if self.scalp or self.atr_filters:
             vp += " | ATR=%s" % fmt(ev.atr)
         log.info("CANDLE %s %-9s | OI=%s OI_EMA=%s S1=%+d(%s) | close=%s EMA9=%s S2=%+d(%s) | delta=%s vol=%s "
                  "imb=%s[%s] VWAP=%s fut=%s S3=%+d(%s)%s | KRONOS votes=%s median=%s%% (%ss) | DECISION=%s | skip=%s",
@@ -5026,18 +5816,19 @@ class Strategy:
         r = self.broker.option_chain(us.spot.security_id, "IDX_I", us.expiry.isoformat())
         if not r.ok:
             return False, "option chain: %s" % r.short()
-        atm = pick_atm(r.data)
-        if atm is None:
-            return False, "option chain empty"
-        spot, strike, ce, pe = atm
-        leg = ce if side == "CE" else pe
+        pick = pick_strike(r.data, side, c.OPTION_STRIKE_OFFSET)
+        if pick is None:
+            return False, "option chain empty" if pick_atm(r.data) is None else \
+                "option chain has no strike %d in the money" % int(c.OPTION_STRIKE_OFFSET)
+        spot, strike, leg = pick
         sid = str(leg.get("security_id") or "")
         contract = self.master.by_security(sid) if sid else None
         if contract is None:
             contract = self.master.option(us.name, us.expiry, strike, side)
         if contract is None or contract.option_type != side or contract.expiry != us.expiry \
                 or abs(contract.strike - strike) > 1e-6 or contract.underlying != us.name:
-            return False, "ATM %s %s not matched in instrument master (chain id %s)" % (strike, side, sid)
+            return False, "%s %s %s not matched in instrument master (chain id %s)" % (
+                "ATM" if not int(c.OPTION_STRIKE_OFFSET) else "%d ITM" % int(c.OPTION_STRIKE_OFFSET), strike, side, sid)
         qty = contract.lot_size * int(c.LOTS)
         if qty <= 0:
             return False, "lot size missing"

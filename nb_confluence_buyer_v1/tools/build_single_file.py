@@ -119,6 +119,12 @@ def build():
                 if any(p.search(l) for p in BLOCKED)]
         if hits:
             raise SystemExit("patterns Dhan Cloud blocks, in %s:\n  %s" % (fname, "\n  ".join(hits)))
+        # only main.py's D./S. prefixes are rewritten: another module must import those names, not the alias
+        left = ["%d: %s" % (i, l.strip()) for i, l in enumerate(text.splitlines(), 1)
+                if not l.lstrip().startswith("#") and DS_PREFIX.search(l)]
+        if left:
+            raise SystemExit("D./S. module aliases left in %s (import the names instead):\n  %s"
+                             % (fname, "\n  ".join(left)))
         out.write_text(text, encoding="utf-8")
         print("wrote %s (%d lines)" % (out, text.count("\n")))
 

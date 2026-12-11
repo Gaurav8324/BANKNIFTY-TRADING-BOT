@@ -57,6 +57,73 @@ def test_choose_expiry_skips_today():
     assert D.choose_expiry(exps, date(2026, 12, 7)) == date(2026, 12, 8)
     assert D.choose_expiry(exps, date(2026, 12, 8)) == date(2026, 12, 15)     # expiry day -> next one
     assert D.choose_expiry([], date(2026, 12, 8)) is None
+    assert D.choose_expiry(exps, date(2026, 12, 7), min_days=3) == date(2026, 12, 15)   # OPTION_MIN_DAYS_TO_EXPIRY
+    assert D.choose_expiry(exps, date(2026, 12, 7), min_days=0) == date(2026, 12, 8)    # never below 1 day
+    assert D.choose_expiry(exps, date(2026, 12, 20), min_days=3) is None
+
+
+def test_pick_strike_moves_into_the_money():
+    chain = {"last_price": 26012.4, "oc": {
+        "%.6f" % k: {"ce": {"security_id": 100 + i}, "pe": {"security_id": 200 + i}}
+        for i, k in enumerate((25900, 25950, 26000, 26050, 26100))}}
+    assert D.pick_strike(chain, "CE")[1:] == (26000.0, {"security_id": 102})
+    assert D.pick_strike(chain, "PE")[1:] == (26000.0, {"security_id": 202})
+    assert D.pick_strike(chain, "CE", 1)[1:] == (25950.0, {"security_id": 101})     # ITM call: lower strike
+    assert D.pick_strike(chain, "PE", 2)[1:] == (26100.0, {"security_id": 204})     # ITM put: higher strike
+    assert D.pick_strike(chain, "PE", 3) is None and D.pick_strike({"last_price": 0, "oc": {}}, "CE") is None
+    chain["last_price"] = 26025.0                                        # exact tie -> lower strike, as pick_atm
+    assert D.pick_strike(chain, "CE")[1] == 26000.0
+
+
+def test_expiry_pattern_and_past_expiries():
+    cal = D.Calendar(["2026-11-24", "2026-11-10", "2026-12-25"])
+    assert D.expiry_pattern([date(2026, 12, 8), date(2026, 12, 15), date(2026, 12, 29)]) == ("WEEK", 1)
+    # monthly, one moved to a Monday by a holiday: the tie goes to the later weekday (Tuesday)
+    assert D.expiry_pattern([date(2026, 12, 29), date(2027, 1, 25)]) == ("MONTH", 1)
+    # weekly Tuesdays; 10 Nov falls before `first` once moved back, 24 Nov (holiday) moves to Monday 23 Nov
+    assert D.past_expiries("WEEK", 1, date(2026, 11, 10), date(2026, 12, 8), cal) == [
+        date(2026, 11, 17), date(2026, 11, 23), date(2026, 12, 1), date(2026, 12, 8)]
+    assert D.past_expiries("MONTH", 1, date(2026, 9, 1), date(2026, 12, 29), cal) == [
+        date(2026, 9, 29), date(2026, 10, 27), date(2026, 11, 23), date(2026, 12, 29)]
+    flag, exps = D.replay_expiries([date(2026, 12, 15), date(2026, 12, 8)], date(2026, 11, 16), cal)
+    assert flag == "WEEK" and exps == [date(2026, 11, 17), date(2026, 11, 23), date(2026, 12, 1), date(2026, 12, 8),
+                                       date(2026, 12, 15)]
+    assert D.replay_expiries([], date(2026, 11, 16), cal) == ("WEEK", [])
+
+
+def test_expiry_for_a_replayed_day():
+    exps = [date(2026, 11, 23), date(2026, 12, 1), date(2026, 12, 8), date(2026, 12, 15)]
+    assert D.expiry_for(exps, date(2026, 11, 30)) == (date(2026, 12, 1), 1)
+    assert D.expiry_for(exps, date(2026, 12, 1)) == (date(2026, 12, 8), 2)       # expiry day: the next one, code 2
+    assert D.expiry_for(exps, date(2026, 11, 30), min_days=3) == (date(2026, 12, 8), 2)
+    assert D.expiry_for(exps, date(2026, 12, 2), min_days=7) == (date(2026, 12, 15), 2)
+    assert D.expiry_for(exps, date(2026, 12, 15)) == (None, 0)
+
+
+def test_master_option_expiries_strikes_and_step(master):
+    assert master.option_expiries("NIFTY") == [date(2026, 12, 8), date(2026, 12, 15)]
+    assert master.option_expiries("BANKNIFTY") == [date(2026, 12, 29), date(2027, 1, 25)]
+    ks = master.option_strikes("NIFTY", date(2026, 12, 8), "PE")
+    assert ks == [25900.0, 25950.0, 26000.0, 26050.0, 26100.0] and D.strike_step(ks) == 50.0
+    assert D.strike_step(master.option_strikes("BANKNIFTY", date(2026, 12, 29), "CE")) == 100.0
+    assert D.strike_step([25900, 25950, 26000, 26100, 26200]) == 50.0 and D.strike_step([1.0]) == 0.0
+
+
+def test_parse_rolling_answer():
+    t0 = int(D.epoch_from_ist(datetime(2026, 10, 27, 12, 0)))
+    leg = {"open": [142.5, None, 139.0], "high": [145.0, 141.8, 140.0], "low": [139.6, 138.9, 138.0],
+           "close": [140.2, 139.4, 0.0], "iv": [13.8, 13.7, 13.7], "spot": [25812.4, 25806.9, 25800.0],
+           "strike": [25800.0, 25800.0, 25800.0], "timestamp": [t0 + 60, t0, t0 + 120]}
+    ser = D.parse_rolling({"data": {"ce": leg, "pe": None}}, "CE")
+    assert ser["ts"].tolist() == [t0, t0 + 60]                        # sorted; the bar with no price dropped
+    assert ser["open"].tolist() == [139.4, 142.5]                     # a missing open takes the close
+    assert ser["close"].tolist() == [139.4, 140.2] and ser["strike"].tolist() == [25800.0, 25800.0]
+    assert ser["iv"].tolist() == [13.7, 13.8] and ser["spot"].tolist() == [25806.9, 25812.4]
+    assert D.parse_rolling({"ce": leg, "pe": None}, "CE") is not None          # without the outer "data"
+    assert D.parse_rolling({"data": {"ce": leg, "pe": None}}, "PE") is None    # the other leg is empty
+    assert D.parse_rolling({"data": {"ce": None, "pe": None}}, "CE") is None and D.parse_rolling("", "CE") is None
+    ist = dict(leg, timestamp=[t + 19800 for t in leg["timestamp"]])          # IST wall-clock epochs
+    assert D.parse_rolling({"ce": ist}, "CE")["ts"].tolist() == [t0, t0 + 60]
 
 
 def test_pick_atm_from_chain():

@@ -50,6 +50,7 @@ class FakeDhan:
         self.calls = []
         self.kill_switch = "INACTIVE"
         self.reject_next = {}                 # method name -> fail dict
+        self.rolling = None                   # fn(underlying id, flag, code, strike label, CALL/PUT, day) -> leg dict
 
     # ------------------------------------------------------------ helpers
     def _log(self, name, **kw):
@@ -278,6 +279,17 @@ class FakeDhan:
         if oi and self.history_oi:
             out["open_interest"] = list(np.asarray(h["oi"])[m])
         return ok(out)
+
+    def expired_options_data(self, security_id, exchange_segment, instrument_type, expiry_flag, expiry_code, strike,
+                             drv_option_type, required_data, from_date, to_date, interval=1):
+        self._log("expired_options_data", security_id=security_id, flag=expiry_flag, code=expiry_code, strike=strike,
+                  type=drv_option_type, day=from_date, to=to_date, interval=interval)
+        leg = self.rolling(str(security_id), expiry_flag, int(expiry_code), strike, drv_option_type, from_date) \
+            if self.rolling is not None else None
+        if not leg:
+            return fail("DH-907", "no data")
+        key = "ce" if drv_option_type == "CALL" else "pe"
+        return ok({"data": {key: leg, "pe" if key == "ce" else "ce": None}})     # as Dhan: {"data": {"ce", "pe"}}
 
     def expiry_list(self, under_security_id, under_exchange_segment):
         return wrapped(self.expiries.get(str(under_security_id), []))

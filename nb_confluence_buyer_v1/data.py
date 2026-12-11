@@ -224,6 +224,17 @@ class InstrumentMaster:
             return None
         return self._contract(rows.iloc[0], underlying)
 
+    def option_expiries(self, underlying):
+        """Expiry dates of the underlying's listed options, oldest first."""
+        rows = self.df[(self.df["INSTRUMENT"] == "OPTIDX") & (self.df["UNDERLYING_SYMBOL"] == underlying)]
+        return sorted({d for d in rows["_expiry"] if pd.notna(d) and d.year > 1900})
+
+    def option_strikes(self, underlying, expiry, option_type):
+        """Listed strikes of one expiry and option type, ascending."""
+        rows = self.df[(self.df["INSTRUMENT"] == "OPTIDX") & (self.df["UNDERLYING_SYMBOL"] == underlying)
+                       & (self.df["_expiry"] == expiry) & (self.df["OPTION_TYPE"] == option_type)]
+        return sorted({float(s) for s in rows["_strike"] if pd.notna(s)})
+
 
 # --------------------------------------------------------------------------- #
 # candles
@@ -375,22 +386,160 @@ def fetch_history(broker, contract, instrument, days_back, today, now_ts, oi, in
     return parse_intraday(r.data, now_ts=now_ts, closed_only=True, bar_seconds=60 * int(interval)), r
 
 
+def bars_dict(df, strike=0.0):
+    """Candles (parse_intraday) as the dict of arrays the option replay uses: ts, open, high, low, close, strike."""
+    if df is None or not len(df):
+        return None
+    out = {"ts": df.index.to_numpy(dtype=np.int64)}
+    for k in ("open", "high", "low", "close"):
+        out[k] = df[k].to_numpy(dtype=float)
+    out["strike"] = np.full(len(df), float(strike))
+    return out
+
+
+def parse_rolling(payload, side):
+    """One leg ("CE" / "PE") of a /charts/rollingoption (expired options) answer -> dict of numpy arrays, oldest
+    first: ts (bar start, UTC epoch seconds), open, high, low, close, strike, iv, spot. None when empty."""
+    d = payload
+    if isinstance(d, dict) and isinstance(d.get("data"), dict):
+        d = d["data"]
+    leg = d.get("ce" if side == "CE" else "pe") if isinstance(d, dict) else None
+    if not isinstance(leg, dict) or not leg.get("timestamp"):
+        return None
+    n = len(leg["timestamp"])
+
+    def col(name):
+        v = leg.get(name)
+        if not isinstance(v, list) or len(v) != n:
+            return np.full(n, np.nan)
+        return pd.to_numeric(pd.Series(v), errors="coerce").to_numpy(dtype=float)
+
+    ts = np.array([int(float(t)) for t in leg["timestamp"]], dtype=np.int64)
+    ts = ts - epoch_shift(ts)
+    out = {k: col(k) for k in ("open", "high", "low", "close", "strike", "iv", "spot")}
+    c = out["close"]
+    ok = np.isfinite(c) & (c > 0) & np.isfinite(out["strike"])
+    order = np.argsort(ts[ok], kind="stable")
+    res = {"ts": ts[ok][order]}
+    for k, v in out.items():
+        res[k] = v[ok][order]
+    c = res["close"]
+    res["open"] = np.where(np.isfinite(res["open"]) & (res["open"] > 0), res["open"], c)
+    res["high"] = np.fmax(np.fmax(res["high"], res["open"]), c)
+    res["low"] = np.fmin(np.fmin(res["low"], res["open"]), c)
+    return res if len(res["ts"]) else None
+
+
 # --------------------------------------------------------------------------- #
 # option selection
 # --------------------------------------------------------------------------- #
-def choose_expiry(expiries, today):
-    """Nearest expiry; on that expiry's own day use the next one."""
+def choose_expiry(expiries, today, min_days=1):
+    """Nearest expiry at least `min_days` (>= 1) calendar days away: on an expiry's own day, the next one."""
     ds = []
     for e in expiries or []:
         try:
             ds.append(date.fromisoformat(str(e)[:10]))
         except ValueError:
             continue
-    ds = sorted(d for d in ds if d >= today)
-    for d in ds:
-        if d > today:
+    for d in sorted(ds):
+        if (d - today).days >= max(1, int(min_days)):
             return d
     return None
+
+
+def expiry_for(expiries, day, min_days=1):
+    """(expiry, rank) of the option bought on `day`: the nearest expiry at least `min_days` (>= 1) calendar days
+    after it, and its rank among the expiries on or after `day` (1 = the nearest; the expired-options data's
+    expiryCode). (None, 0) if there is none."""
+    upcoming = sorted(e for e in expiries if e >= day)
+    for k, e in enumerate(upcoming):
+        if (e - day).days >= max(1, int(min_days)):
+            return e, k + 1
+    return None, 0
+
+
+def expiry_pattern(dates):
+    """("WEEK" or "MONTH", weekday) of an underlying's option expiries: WEEK when its nearest ones are at most
+    8 days apart; the weekday is the most common one (ties: the later day, as holidays move expiries earlier)."""
+    ds = sorted(set(dates))
+    gaps = [(b - a).days for a, b in zip(ds[:4], ds[1:4])]
+    kind = "WEEK" if any(g <= 8 for g in gaps) else "MONTH"
+    count = {}
+    for d in ds[:8]:
+        count[d.weekday()] = count.get(d.weekday(), 0) + 1
+    return kind, (max(count, key=lambda w: (count[w], w)) if count else 1)
+
+
+def past_expiries(kind, weekday, first, last, cal):
+    """Expiry dates from `first` to `last`: every week's `weekday` (WEEK) or the last `weekday` of each month
+    (MONTH), moved back to the previous trading day when that day is a holiday."""
+    nominal = []
+    if kind == "WEEK":
+        d = first - timedelta(days=(first.weekday() - weekday) % 7)
+        while d <= last + timedelta(days=7):
+            nominal.append(d)
+            d += timedelta(days=7)
+    else:
+        y, m = first.year, first.month
+        while date(y, m, 1) <= last:
+            nxt = date(y + (m == 12), m % 12 + 1, 1)
+            d = nxt - timedelta(days=1)
+            nominal.append(d - timedelta(days=(d.weekday() - weekday) % 7))
+            y, m = nxt.year, nxt.month
+    out = set()
+    for d in nominal:
+        while not cal.is_trading_day(d):
+            d -= timedelta(days=1)
+        if first <= d <= last:
+            out.add(d)
+    return sorted(out)
+
+
+def replay_expiries(listed, first, cal):
+    """(flag, expiries from `first` on) for replayed days: past expiries from the pattern of the listed ones
+    (expiry_pattern, past_expiries) before the first listed expiry, then the listed ones themselves."""
+    listed = sorted(set(listed))
+    if not listed:
+        return "WEEK", []
+    kind, wd = expiry_pattern(listed)
+    return kind, [d for d in past_expiries(kind, wd, first, listed[0], cal) if d < listed[0]] + listed
+
+
+def strike_step(strikes):
+    """The usual gap between listed strikes (the most common one; ties: the smaller)."""
+    s = sorted(set(float(x) for x in strikes))
+    count = {}
+    for a, b in zip(s, s[1:]):
+        g = round(b - a, 2)
+        if g > 0:
+            count[g] = count.get(g, 0) + 1
+    return float(max(count, key=lambda g: (count[g], -g))) if count else 0.0
+
+
+def pick_strike(chain, side, offset=0):
+    """From an option-chain payload: (spot, strike, leg dict) of the ATM strike (closest to spot; ties: the
+    lower) moved `offset` strikes in the money (CE: lower strikes, PE: higher). None if there is no such strike."""
+    if not isinstance(chain, dict):
+        return None
+    spot = float(chain.get("last_price") or 0)
+    oc = chain.get("oc") or {}
+    if spot <= 0 or not oc:
+        return None
+    rows = []
+    for k, v in oc.items():
+        try:
+            rows.append((float(k), v))
+        except (TypeError, ValueError):
+            continue
+    if not rows:
+        return None
+    rows.sort(key=lambda r: r[0])
+    i = min(range(len(rows)), key=lambda n: (abs(rows[n][0] - spot), rows[n][0]))
+    i += -int(offset) if side == "CE" else int(offset)
+    if not 0 <= i < len(rows):
+        return None
+    strike, v = rows[i]
+    return spot, strike, (v or {}).get("ce" if side == "CE" else "pe") or {}
 
 
 def pick_atm(chain):

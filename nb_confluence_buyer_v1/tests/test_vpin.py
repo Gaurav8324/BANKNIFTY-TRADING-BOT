@@ -13,9 +13,11 @@ import main
 from fake_dhan import make_minute_history
 from risk import scalp_plan
 from signals import Signal
-from vpin import (ReplayData, ReplayRule, ReplayTrade, VpinResult, _vp_minute_exit, compute_vpin, replay_grid_rules,
-                  replay_rule, replay_stats, s5_vpin, s5_vwap_filter, vp_bucket_sizes, vp_buy_share, vp_days,
-                  vp_fill_buckets, vp_hhmm, vp_price_changes, vp_series, vpin_flow_against, vpin_replay, vpin_states)
+from vpin import (OptionReplay, ReplayData, ReplayRule, ReplayTrade, VpinResult, _vp_minute_exit, compute_vpin,
+                  cost_points, expiry_code_verdict, implied_days, option_reasons, option_stats, replay_grid_rules,
+                  replay_rule, replay_stats, s5_entry_filters, s5_vpin, s5_vwap_filter, vp_bucket_sizes,
+                  vp_buy_share, vp_days, vp_fill_buckets, vp_hhmm, vp_price_changes, vp_series, vpin_flow_against,
+                  vpin_replay, vpin_states)
 
 TODAY = date(2026, 12, 7)
 CAL = D.Calendar(main.NSE_HOLIDAYS)
@@ -246,17 +248,17 @@ def test_minute_exit_inside_a_bar():
 
     rd = minute_bars((100, 105, 95, 101), (101, 111, 89, 100))
     assert _vp_minute_exit(rd, plan(), 0) is None
-    assert _vp_minute_exit(rd, plan(), 1) == (90.0, 81, "stop")        # both touched: the stop counts first
-    assert _vp_minute_exit(rd, plan(-1), 1) == (110.0, 81, "stop")
-    assert _vp_minute_exit(minute_bars((85, 86, 80, 84)), plan(), 0) == (85.0, 1, "stop")       # opened through it
-    assert _vp_minute_exit(minute_bars((112, 115, 108, 114)), plan(), 0) == (110.0, 1, "target")  # target price
+    assert _vp_minute_exit(rd, plan(), 1) == (90.0, 81, "stop", "level")      # both touched: the stop counts first
+    assert _vp_minute_exit(rd, plan(-1), 1) == (110.0, 81, "stop", "level")
+    assert _vp_minute_exit(minute_bars((85, 86, 80, 84)), plan(), 0) == (85.0, 1, "stop", "open")  # opened through it
+    assert _vp_minute_exit(minute_bars((112, 115, 108, 114)), plan(), 0) == (110.0, 1, "target", "open")
     rd = minute_bars((100, 101, 99, 100), (100, 101, 99, 100), (100, 101, 99, 100.5))
     p = plan()
-    assert [_vp_minute_exit(rd, p, i) for i in range(3)] == [None, None, (100.5, 181, "time stop")]
+    assert [_vp_minute_exit(rd, p, i) for i in range(3)] == [None, None, (100.5, 181, "time stop", "close")]
     p = plan(be=0.5)                                                    # breakeven trigger 105
     rd = minute_bars((100, 106, 99.5, 104), (104, 104.5, 99, 99.5))
     assert _vp_minute_exit(rd, p, 0) is None and p.be_done and p.stop == 100.0
-    assert _vp_minute_exit(rd, p, 1) == (100.0, 81, "breakeven stop")
+    assert _vp_minute_exit(rd, p, 1) == (100.0, 81, "breakeven stop", "level")
 
 
 def test_replay_scalp_targets_stops_time_and_breakeven():
@@ -314,3 +316,230 @@ def test_replay_stats_and_grid():
     assert "VWAP filter off" in names and "no entry pause" in names and "target 2.0 ATR" in names
     assert "S5 exits only (no target/stop/time)" in names and "flow exit off" in names
     assert any(n.startswith("scalp:") for n in (r.name for r in replay_grid_rules(ReplayRule())))
+
+
+# ------------------------------------------------------------- entry filters
+def test_cost_points():
+    assert cost_points(63.0, 65, 26000.0) == pytest.approx(63.0 / 32.5 + 1.04)
+    assert cost_points(54.0, 30, 59000.0) == pytest.approx(3.6 + 2.36)
+
+
+def test_s5_entry_filters():
+    buy, sell = Signal(1, "toxic buying", {"cdf": 0.9}), Signal(-1, "toxic selling", {})
+    assert s5_entry_filters(buy, 105.0, 100.0, 2.0) is buy                     # every filter off
+    assert s5_entry_filters(Signal(), 105.0, 100.0, 2.0, max_vwap_atr=1.0).direction == 0
+    # stretch: 2.5 ATR past VWAP in the signal's direction
+    s = s5_entry_filters(buy, 105.0, 100.0, 2.0, max_vwap_atr=1.5)
+    assert s.direction == 0 and "futures 2.5 ATR above VWAP > 1.5" in s.reason and s.values["stretch"] == 2.5
+    assert s5_entry_filters(buy, 105.0, 100.0, 2.0, max_vwap_atr=3.0).direction == 1
+    assert s5_entry_filters(sell, 95.0, 100.0, 2.0, max_vwap_atr=1.5).direction == 0
+    assert s5_entry_filters(sell, 105.0, 100.0, 2.0, max_vwap_atr=1.5).direction == -1     # the other side: no stretch
+    assert "unknown" in s5_entry_filters(buy, 105.0, float("nan"), 2.0, max_vwap_atr=1.5).reason
+    # cost: 3 points against a 10-point ATR is 0.30 ATR
+    s = s5_entry_filters(buy, 105.0, 100.0, 10.0, cost=3.0, max_cost_atr=0.25)
+    assert s.direction == 0 and "costs 3.0 pts = 0.30 ATR > 0.25" in s.reason
+    assert s5_entry_filters(buy, 105.0, 100.0, 20.0, cost=3.0, max_cost_atr=0.25).direction == 1
+    assert "ATR is unknown" in s5_entry_filters(buy, 105.0, 100.0, float("nan"), cost=3.0, max_cost_atr=0.25).reason
+    # OI: must have risen over the 15 minutes
+    s = s5_entry_filters(sell, 95.0, 100.0, 2.0, oi_now=1_010_000, oi_then=1_000_000, oi_confirm=True)
+    assert s.direction == -1 and s.reason == "toxic selling, OI +10000 in 15 min" and s.values["oi_change"] == 10000
+    s = s5_entry_filters(sell, 95.0, 100.0, 2.0, oi_now=990_000, oi_then=1_000_000, oi_confirm=True)
+    assert s.direction == 0 and "OI -10000 in 15 min (no new positions)" in s.reason
+    assert s5_entry_filters(sell, 95.0, 100.0, 2.0, oi_now=None, oi_then=1.0, oi_confirm=True).direction == 0
+    # all three, all passing
+    s = s5_entry_filters(buy, 101.0, 100.0, 4.0, 2e6, 1e6, 0.5, max_vwap_atr=1.0, oi_confirm=True, max_cost_atr=0.2)
+    assert s.direction == 1 and s.values["cdf"] == 0.9 and s.values["atr"] == 4.0
+
+
+def test_replay_states_carry_the_oi_and_the_filters_use_it():
+    df = day_with_phases([("10:15", -4.0), ("11:15", +4.0)])
+    plain = vpin_states(df, 1, **PARAMS)
+    assert all(math.isnan(s.oi) for s in plain.states[plain.replay_days[0]])     # no OI column: unknown
+    base = replay_rule(plain, ReplayRule("t"), "09:30", "14:30", "15:15", 1, 2)
+    assert not replay_rule(plain, ReplayRule("t", oi_confirm=True), "09:30", "14:30", "15:15", 1, 2)
+    df["oi"] = 1e6 + 100.0 * np.arange(len(df))                                   # OI rising all the time
+    df.iloc[5, df.columns.get_loc("oi")] = 0.0                                    # a bar without OI keeps the last
+    rd = vpin_states(df, 1, **PARAMS)
+    st = {vp_hhmm(s.ts): s for s in rd.states[rd.replay_days[0]]}
+    assert st["10:00"].oi - st["10:00"].oi_then == pytest.approx(1500.0)          # 15 one-minute bars of +100
+    assert st["10:00"].bar == upto("09:59") and st["10:00"].px == float(df["close"].loc[upto("09:59")])
+    rising = replay_rule(rd, ReplayRule("t", oi_confirm=True), "09:30", "14:30", "15:15", 1, 2)
+    assert [(t.entry_ts, t.exit_ts) for t in rising] == [(t.entry_ts, t.exit_ts) for t in base]
+    df["oi"] = 2e6 - 100.0 * np.arange(len(df))                                   # OI falling: no new positions
+    rd = vpin_states(df, 1, **PARAMS)
+    assert not replay_rule(rd, ReplayRule("t", oi_confirm=True), "09:30", "14:30", "15:15", 1, 2)
+
+
+def test_replay_cost_and_stretch_filters():
+    rd = vpin_states(day_with_phases([("10:15", -4.0), ("11:15", +4.0)]), 1, **PARAMS)
+    base = replay_rule(rd, ReplayRule("t"), "09:30", "14:30", "15:15", 1, 2)
+    assert base
+    assert not replay_rule(rd, ReplayRule("t", max_cost_atr=0.25), "09:30", "14:30", "15:15", 1, 2, cost=1000.0)
+    cheap = replay_rule(rd, ReplayRule("t", max_cost_atr=0.25), "09:30", "14:30", "15:15", 1, 2, cost=0.01)
+    assert [t.entry_ts for t in cheap] == [t.entry_ts for t in base]
+    for t in replay_rule(rd, ReplayRule("t", max_vwap_atr=1.5, cdf_min=0.0, flow_min=0.0), "09:30", "14:30", "15:15",
+                         1, 9):
+        s = next(x for x in rd.states[rd.replay_days[0]] if x.ts == t.entry_ts)
+        assert t.direction * (s.px - s.vwap) / s.atr <= 1.5
+
+
+def test_grid_rows_for_the_entry_filters():
+    scalp = ReplayRule("your settings", target_atr=1.5, stop_atr=1.0, time_stop=20)
+    names = [r.name for r in replay_grid_rules(scalp)]
+    assert len(names) == 19 and names[-5:] == ["OI must rise over 15 min", "at most 1.5 ATR past VWAP",
+                                               "at most 3.0 ATR past VWAP", "costs at most 0.15 ATR",
+                                               "costs at most 0.25 ATR"]
+    assert len(replay_grid_rules(ReplayRule())) == 13
+    on = ReplayRule("your settings", oi_confirm=True, max_vwap_atr=1.5, max_cost_atr=0.25)
+    names = [r.name for r in replay_grid_rules(on)]
+    assert {"no OI filter", "no stretch filter", "no cost filter", "at most 3.0 ATR past VWAP",
+            "costs at most 0.15 ATR"} <= set(names) and "at most 1.5 ATR past VWAP" not in names
+
+
+# ------------------------------------------------------- replay on option prices
+NOV30 = date(2026, 11, 30)
+EXPIRIES = [date(2026, 11, 23), date(2026, 12, 1), date(2026, 12, 8), date(2026, 12, 15)]
+
+
+def ist(d, hhmm):
+    return int(D.epoch_from_ist(datetime.combine(d, datetime.strptime(hhmm, "%H:%M").time())))
+
+
+def index_at(t, d=NOV30):
+    """The index on the synthetic day: 26000 at 09:15, -4 a minute until 10:30, then flat."""
+    return 26000.0 - 4.0 * min(max((t - ist(d, "09:15")) // 60, 0), 75)
+
+
+def option_bars(side, strike_of, d=NOV30):
+    """A day of 1-minute option bars: close = 100 + 0.5 x (moneyness), open 0.5 above, high +1, low -2."""
+    ts = np.array([ist(d, "09:15") + 60 * n for n in range(375)], dtype=np.int64)
+    s = np.array([index_at(t, d) for t in ts])
+    k = np.array([strike_of(x) for x in s])
+    c = 100.0 + 0.5 * ((s - k) if side == "CE" else (k - s))
+    return {"ts": ts, "open": c + 0.5, "high": c + 1.0, "low": c - 2.0, "close": c, "strike": k,
+            "iv": np.full(len(ts), 12.0), "spot": s}
+
+
+def rolling_fetcher(conv, log):
+    """Expired-options series relative to each minute's ATM; conv = +1: "ATM+1" is the next higher strike."""
+    def fetch(day, flag, code, label, side):
+        log.append((day, flag, code, label, side))
+        j = 0 if label == "ATM" else int(label[3:])
+        return option_bars(side, lambda s: round(s / 50.0) * 50.0 + conv * j * 50.0, day), ""
+    return fetch
+
+
+def put_trade(exit_at="close", exit_hhmm="09:52", exit_px=25852.0, d=NOV30):
+    return ReplayTrade(-1, ist(d, "09:40"), 25904.0, ist(d, exit_hhmm) + 41, exit_px, "target",
+                       entry_bar=ist(d, "09:39"), exit_bar=ist(d, exit_hhmm), exit_at=exit_at)
+
+
+def replay_for(today, rolling=None, listed=None, index=None, max_calls=100, expiries=EXPIRIES):
+    st = np.array([ist(NOV30, "09:52")], dtype=np.int64)
+    rd = ReplayData(st, np.array([25853.0]), np.array([25855.0]), np.array([25849.0]), np.array([25852.0]),
+                    vp_days(st), [int(vp_days(st)[0])], {})
+
+    def missing(*a):
+        return None, "not expected"
+
+    return OptionReplay(rd, expiries, "WEEK", 50.0, today, 65, rolling or missing, listed or missing,
+                        index or missing, lambda e, s: [25800.0, 25850.0, 25900.0, 25950.0, 26000.0],
+                        lambda buy, sell: 50.0, slip_pct=0.2, max_calls=max_calls)
+
+
+@pytest.mark.parametrize("conv", [1, -1])
+def test_option_replay_follows_the_strike_across_atm_labels(conv):
+    calls = []
+    rep = replay_for(date(2026, 12, 7), rolling=rolling_fetcher(conv, calls))
+    f, why = rep.price(put_trade())
+    assert why == "" and f.source == "expired" and f.side == "PE" and f.expiry == date(2026, 12, 1) and f.code == 1
+    assert f.strike == 25900.0                                   # ATM at 09:39 (index 25904)
+    assert f.entry == pytest.approx(98.0 + 0.196)                # close 98.00 + 0.2% slippage
+    assert f.exit == pytest.approx(124.0 - 0.248)                # at 09:52 the ATM is 25850: the 25900 put is ATM+1 away
+    assert f.net == pytest.approx((f.exit - f.entry) * 65 - 50.0) and f.charges == 50.0
+    labels = [c[3] for c in calls]
+    assert labels == (["ATM", "ATM+1"] if conv == 1 else ["ATM", "ATM+1", "ATM-1"]) and rep.sign["PE"] == conv
+    assert all(c[:3] == (NOV30, "WEEK", 1) for c in calls) and rep.calls == len(calls)
+    rep.price(put_trade())                                       # cached: no new calls
+    assert rep.calls == len(calls)
+    assert rep.checks and rep.checks[0][:3] == (NOV30, 1, "PE") and math.isfinite(rep.checks[0][-1])
+
+
+def test_option_replay_exit_inside_a_bar():
+    rep = replay_for(date(2026, 12, 7), rolling=rolling_fetcher(1, []))
+    f, _ = rep.price(put_trade("open"))
+    assert f.exit == pytest.approx(124.5 - 0.249)                # the option's open
+    f, _ = rep.price(put_trade("level", exit_px=25851.0))        # 1/3 up the futures bar = 2/3 up the put's bar
+    assert f.exit == pytest.approx(122.0 + 2.0 / 3.0 * 3.0 - 0.248)
+
+
+def test_option_replay_listed_contract_and_strike_offset():
+    calls = []
+
+    def listed(expiry, strike, side):
+        calls.append((expiry, strike, side))
+        return option_bars(side, lambda s: strike), ""
+
+    def index():
+        b = option_bars("CE", lambda s: 0.0)
+        return {"ts": b["ts"], "open": b["spot"], "high": b["spot"], "low": b["spot"], "close": b["spot"],
+                "strike": b["strike"]}, ""
+
+    rep = replay_for(NOV30, listed=listed, index=index)          # replayed today: the 1 Dec expiry is still listed
+    f, why = rep.price(put_trade())
+    assert why == "" and f.source == "listed" and f.strike == 25900.0 and f.expiry == date(2026, 12, 1)
+    assert f.entry == pytest.approx(98.196) and f.exit == pytest.approx(123.752)
+    f, _ = rep.price(put_trade(), offset=1)                      # one strike in the money: the 25950 put
+    assert f.strike == 25950.0 and f.entry == pytest.approx(123.0 + 0.246)
+    assert calls == [(date(2026, 12, 1), 25900.0, "PE"), (date(2026, 12, 1), 25950.0, "PE")]
+    assert rep.calls == 3                                        # the index once, each contract once
+    ce = ReplayTrade(1, ist(NOV30, "09:40"), 25904.0, ist(NOV30, "09:52"), 25852.0, "stop",
+                     entry_bar=ist(NOV30, "09:39"), exit_bar=ist(NOV30, "09:52"))
+    f, _ = rep.price(ce, offset=1)
+    assert f.side == "CE" and f.strike == 25850.0 and f.net < 0  # ITM call: the lower strike
+    late = ReplayTrade(-1, ist(NOV30, "10:41"), 25700.0, ist(NOV30, "10:52"), 25700.0, "stop",
+                       entry_bar=ist(NOV30, "10:40"), exit_bar=ist(NOV30, "10:52"))
+    # the index (25700) is 2 strikes below the lowest listed one (25800): no ATM contract to price
+    assert rep.price(late) == (None, "strike outside the listed range")
+
+
+def test_option_replay_reasons_it_cannot_price():
+    today = date(2027, 1, 5)
+    many = [date(2026, 12, 1), date(2026, 12, 8), date(2026, 12, 15), date(2026, 12, 22), date(2026, 12, 29)]
+    rep = replay_for(today, rolling=rolling_fetcher(1, []), expiries=many)
+    assert rep.price(put_trade(), min_days=25) == (None, "expiry beyond the data's far one")
+    assert rep.price(put_trade(), min_days=60) == (None, "no expiry far enough")
+    # the next expiry (code 2) has data up to 3 strikes from the ATM: by 10:30 the index fell 200 points
+    assert rep.price(put_trade(exit_hhmm="10:30", exit_px=25700.0), min_days=3) == \
+        (None, "strike outside the data's ATM range")
+    failing = replay_for(today, rolling=lambda *a: (None, "API data DH-907"), expiries=many)
+    assert failing.price(put_trade()) == (None, "API data DH-907")
+    assert failing.price(put_trade()) == (None, "API data DH-907") and failing.calls == 1     # failures are cached
+    capped = replay_for(today, rolling=rolling_fetcher(1, []), max_calls=1, expiries=many)
+    assert capped.price(put_trade()) == (None, "option-data call limit reached")   # ATM+1 needed at the exit
+    fills = [capped.price(put_trade()), (None, "x"), (None, "x")]
+    assert option_reasons(fills) == {"option-data call limit reached": 1, "x": 2}
+    good = replay_for(date(2026, 12, 7), rolling=rolling_fetcher(1, []))
+    t = put_trade()
+    st = option_stats([t, t], [good.price(t), (None, "x")], [int(vp_days([t.entry_ts])[0])])
+    assert st["n"] == 1 and st["win"] == 1.0 and st["total"] == pytest.approx(good.price(t)[0].net)
+
+
+def test_implied_days():
+    price = 26000 * 0.12 * math.sqrt(7 / 365.0) / math.sqrt(2 * math.pi)     # Bachelier ATM, 7 days at 12%
+    assert implied_days(price, 26000.0, 26000.0, 12.0, True) == pytest.approx(7.0, rel=1e-4)
+    assert implied_days(price, 26000.0, 26000.0, 12.0, False) == pytest.approx(7.0, rel=1e-4)
+    assert implied_days(price + 50, 26050.0, 26000.0, 12.0, True) > 7.0 > implied_days(price, 26050.0, 26000.0, 12.0)
+    assert implied_days(40.0, 26100.0, 26000.0, 12.0, True) == 0.0          # below intrinsic value
+    assert math.isnan(implied_days(100.0, 26000.0, 26000.0, float("nan"))) and math.isnan(implied_days(0, 1, 1, 12))
+
+
+def test_expiry_code_verdict():
+    t = ist(NOV30, "09:30")                                      # 1 Dec 15:30 is 1.25 days later
+    row = (NOV30, 1, "PE", t, 25950.0, 107.0, 12.0, 25936.0, date(2026, 12, 1))
+    med, n, ok = expiry_code_verdict([row + (2.0,), row + (2.6,), row + (float("nan"),)], "WEEK")
+    assert n == 2 and ok and med == pytest.approx(1.05)
+    med, n, ok = expiry_code_verdict([row + (8.4,), row + (8.1,)], "WEEK")    # a week further out: codes shifted
+    assert n == 2 and not ok and med == pytest.approx(7.0)
+    assert expiry_code_verdict([row + (8.4,)], "MONTH")[2]                    # monthly expiries are further apart
+    assert expiry_code_verdict([], "WEEK")[1:] == (0, True)

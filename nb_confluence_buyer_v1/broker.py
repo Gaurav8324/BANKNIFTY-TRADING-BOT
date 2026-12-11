@@ -273,6 +273,18 @@ class Broker:
         return self.call("data", self.dhan.intraday_minute_data, str(security_id), segment, instrument,
                          from_date, to_date, interval=int(interval), oi=bool(oi))
 
+    def rolling_option(self, under_id, expiry_flag, expiry_code, strike, option_type, from_date, to_date, interval=1):
+        """Expired options data (/charts/rollingoption): 1-minute bars of the option `strike` ("ATM", "ATM+1", ...)
+        of the underlying's `expiry_code` (1 near, 2 next, 3 far) WEEK / MONTH expiry; option_type CALL / PUT.
+        One day per call."""
+        try:
+            fn = self.dhan.expired_options_data
+        except AttributeError:
+            return ApiResult(False, kind="input", message="this dhanhq version has no expired_options_data")
+        return self.call("data", fn, str(under_id), "NSE_FNO", "OPTIDX", expiry_flag, int(expiry_code), strike,
+                         option_type, ["open", "high", "low", "close", "iv", "spot", "strike"], from_date, to_date,
+                         interval=int(interval))
+
     def expiry_list(self, under_id, under_segment):
         return self.call("chain", self.dhan.expiry_list, int(under_id), under_segment)
 
