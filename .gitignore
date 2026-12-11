@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+dist/
+# Kronos weights are downloaded by tools/download_weights.py, never committed
+nb_confluence_buyer_v1/weights/

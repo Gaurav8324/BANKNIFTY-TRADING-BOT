@@ -1,0 +1,23 @@
+# NB Confluence Buyer v1 - local runs (python tools/run_local.py), Python 3.11.
+# Dhan Cloud does not use this file: type the lines of dhan_cloud_dependencies.txt
+# into the strategy's Dependencies tab instead (the strategy then uses its
+# built-in NumPy Kronos engine, no torch needed).
+#
+# CPU-only torch comes from the PyTorch index; the default PyPI torch wheel
+# pulls ~3 GB of CUDA libraries.
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+# DhanHQ SDK and its runtime needs
+dhanhq==2.3.0
+pandas==2.3.3
+numpy==2.3.5
+requests==2.34.2
+websockets==15.0.1
+pyOpenSSL==26.5.1
+
+# Kronos (vendored model/ folder) needs
+torch==2.15.0+cpu
+huggingface_hub==0.36.0
+einops==0.8.1
+safetensors==0.6.2
+tqdm==4.67.1
