@@ -172,13 +172,14 @@ ofcore.py - the order-flow engine shared by the three strategies, their replay m
 Everything is computed from 1-minute bars (open, high, low, close, volume, OI), the only order-flow data
 Dhan keeps history for. Live, the bars are built from the market feed; in a replay they come from Dhan's
 history API. The live strategy and its backtest therefore make the same decisions from the same numbers.
-The live strategy also measures a tick-level delta (quote rule on the feed) and logs it next to the bar
-delta, so it can be compared later; it is not used for decisions unless TICK_DELTA_CONFIRM is on.
+Neither the feed nor the history says which side started a trade, so every delta here is an estimate. The live
+strategy also estimates a trade-level delta from the feed (quote rule, else tick rule) and logs it next to the bar
+delta for comparison only; decisions use the bar delta.
 
 Per 1-minute bar
   delta     buy minus sell volume, by Bulk Volume Classification (BVC; Easley, Lopez de Prado and O'Hara,
             2016): buy share = N(dP / sigma), dP the bar's close-to-close change, sigma the standard deviation
-            of the last SIGMA_BARS such changes (overnight gaps excluded), N the normal distribution.
+            of the last 375 such changes (one session; overnight gaps excluded), N the normal distribution.
   profile   the bar's volume spread evenly over the price bins its high-low range covers.
 
 Per session

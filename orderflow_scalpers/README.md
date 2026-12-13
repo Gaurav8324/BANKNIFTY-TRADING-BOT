@@ -22,7 +22,9 @@ own recent history, with real option prices.
 ## 1. Put a strategy on Dhan Cloud
 
 1. **One strategy per file.** Create a strategy in Dhan Cloud and **upload** the file from `dist/` (don't paste
-   it: the files are about 4,800 lines). Each file already contains every module it needs.
+   it: the files are about 4,800 lines). Each file already contains every module it needs, so there is no
+   separate `main.py`: the file *is* the strategy. Upload it as the strategy's only file and delete the default
+   `main.py`, as with your VPIN files, or rename it to `main.py`. It starts itself under either name.
 2. **Dependencies:** `dhanhq==2.3.0`, `pandas==2.3.3`, `numpy==2.3.5`, `requests==2.34.2`,
    `websockets==15.0.1`.
 3. **Credentials:** leave `CLIENT_ID = "{{CLIENT_ID}}"` and `ACCESS_TOKEN = "{{ACCESS_TOKEN}}"` exactly as they
@@ -112,15 +114,36 @@ PICK LONG: XXXX (score)
 
 ## 3. How each strategy decides
 
-All three compute order flow the same way, live, in replay mode and in the backtest. Each 1-minute bar's volume
-is split into buy and sell volume by **bulk volume classification** (Easley, López de Prado & O'Hara): the share
-of buys is the normal CDF of the bar's price change divided by its volatility. Delta = buys − sells. The
-session's **CVD** is the running sum. **VWAP** and its standard deviation are volume-weighted. The volume
-profile gives the **POC** and the **70 % value area**. 5-minute order-flow candles carry their delta and the
-delta's intra-candle min and max (footprint style). The live logs also print a trade-by-trade delta from the
-WebSocket next to it (`tick-delta`: a trade at the ask is a buy, at the bid a sell, else the tick rule), for
-comparison. Decisions use the bar-based delta, because that is what the
-backtest could measure.
+**Delta is an estimate, not exchange-reported data.** Prices and traded volume are real. But neither Dhan's
+live feed nor its history says which side, buyer or seller, started each trade, so the buy / sell split has to
+be inferred. All three strategies infer it the same way live, in replay mode and in the backtest: each 1-minute
+bar's volume is split by **bulk volume classification** (Easley, López de Prado & O'Hara). The share of buys is
+N(ΔP / σ), where:
+
+* ΔP is the bar's close minus the previous bar's close;
+* σ is the standard deviation of the last 375 such changes (one session);
+* N is the normal distribution.
+
+So a bar that rises by one σ counts about 84 % of its volume as buying, and an unchanged bar splits 50 / 50.
+Delta = buys − sells.
+
+The other order-flow measures:
+
+* **CVD:** the session's running sum of delta.
+* **VWAP** and its standard-deviation bands: volume-weighted over the session.
+* **POC** and the **70 % value area:** from the session's volume profile.
+* **5-minute order-flow candles:** each carries its delta and the delta's lowest and highest point inside the
+  candle (footprint style).
+
+The live logs also print a trade-level delta from the WebSocket next to it (`tick-delta`):
+
+* Volume traded at or above the ask counts as buying, at or below the bid as selling; otherwise the tick rule
+  decides. Stocks are streamed without depth, so for them it is the tick rule only.
+* It is an estimate too: the feed sends snapshots, so several trades can arrive as one volume change.
+* It is logged for comparison only. Decisions use the bar-based delta, because that is what the backtest could
+  measure.
+* The one exception is the index strategy's option-tape veto, which uses the trade-level estimate on the ATM
+  option.
 
 ### Index options (`of_index_options.py`)
 
