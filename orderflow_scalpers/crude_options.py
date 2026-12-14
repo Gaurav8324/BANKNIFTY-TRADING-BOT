@@ -356,6 +356,9 @@ class CrudeOptions(Runtime):
             return "time stop: %g min" % float(self.cfg.TIME_STOP_MINUTES)
         return ""
 
+    def max_hold_minutes(self):
+        return float(self.cfg.TIME_STOP_MINUTES) or None
+
     def units_for(self, contract, order_qty):
         c = self.cfg
         if self.qty_mode == "lots" or contract is None:

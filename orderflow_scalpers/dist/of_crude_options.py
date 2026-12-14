@@ -1529,9 +1529,10 @@ def _as_list(x):
 
 
 class Broker:
-    def __init__(self, dhan, cfg):
+    def __init__(self, dhan, cfg, now=time.time):
         self.dhan = dhan
         self.cfg = cfg
+        self.now = now                  # the strategy's clock (epoch seconds)
         http = dhan.dhan_http
         http.timeout = float(cfg.HTTP_TIMEOUT_SECONDS)
         self._wrap_parser(http)
@@ -1543,7 +1544,9 @@ class Broker:
             "other": RateLimiter(cfg.NON_TRADING_RATE_PER_SEC, burst=3),
         }
         self.calls = {k: 0 for k in self.lim}
-        self.auth_failed = False
+        self.auth_failed = False        # Dhan refused the token at least once in this run
+        self.auth_streak = 0            # refusals in a row, no call succeeding in between
+        self.auth_streak_since = 0.0    # when the current run of refusals started
         self.not_subscribed = False
         self.last_http_date = None
 
@@ -1641,10 +1644,17 @@ class Broker:
                         "http_status": -1}
             res = self._to_result(resp)
             if res.ok:
+                self.auth_streak = 0
                 return res
             if res.kind == "auth":
                 self.auth_failed = True
-                blog.critical("AUTH error from Dhan (%s). Token expired/invalid? New orders impossible.", res.short())
+                self.auth_streak += 1
+                if self.auth_streak == 1:       # once per run of refusals, not once per call
+                    self.auth_streak_since = self.now()
+                    blog.critical("AUTH error from Dhan (%s). Token expired/invalid? New orders impossible.",
+                                  res.short())
+                else:
+                    blog.debug("AUTH error again (%d in a row): %s", self.auth_streak, res.short())
                 return res
             if res.kind == "not_subscribed":
                 self.not_subscribed = True
@@ -2820,7 +2830,7 @@ class Position:
     __slots__ = ("no", "key", "contract", "side", "order_qty", "units", "entry_price", "entry_ts",
                  "entry_order_id", "entry_tag", "sl_order_id", "sl_trigger", "sl_limit", "target", "status",
                  "exit_price", "exit_ts", "exit_reason", "last_poll_ts", "triggered_ts", "adopted", "deadline_ts",
-                 "meta", "last_ltp")
+                 "meta", "last_ltp", "last_ltp_ts")
 
     def __init__(self, no, key, contract, side, order_qty, units, entry_price, entry_ts, entry_order_id="",
                  entry_tag=""):
@@ -2842,6 +2852,7 @@ class Position:
         self.deadline_ts = 0.0
         self.meta = {}
         self.last_ltp = None
+        self.last_ltp_ts = 0.0
 
     @property
     def long(self):
@@ -3270,12 +3281,15 @@ A strategy subclasses Runtime and fills in the hooks:
   warmup()                 history before the first live minute
   on_minute(b)             every minute, EVAL_DELAY_SECONDS after the minute that started at epoch b - 60 closed
   exit_reason(pos, ts, px) its own exits (target, time stop, ...); "" = hold
+  max_hold_minutes()       its time stop (None: positions are held to the square-off); with the access token's
+                           expiry it decides the last entry a token allows
   adopt_plan(pos)          (stop, target) for a position found open after a restart without a live stop
   units_for(contract, q)   P&L units of q order units
   eod_extra()              extra lines for the end-of-day report
   replay(days)             REPLAY_DAYS mode
 """
 
+import base64
 import json
 import logging
 import math
@@ -3293,9 +3307,30 @@ FALSE_WORDS = {"false", "0", "no", "off", "disable", "disabled", "stop", "n"}
 TRUE_WORDS = {"true", "1", "yes", "on", "enable", "enabled", "y"}
 EXIT_KINDS = ("target", "stop-loss", "time stop", "EOD square-off", "daily loss cap", "kill switch", "signal")
 NO_DATA_GRACE_SECONDS = 120.0      # the feed's time to send its first ticks before "no data -> market closed"
+TOKEN_EXIT_MARGIN_SECONDS = 300.0  # a new position must be closable this long before the access token expires
+AUTH_DEAD_SECONDS = 120.0          # Dhan refusing the token this long, nothing succeeding: it is gone for this run
+TOKEN_FEED_CODES = (807, 808, 809, 810)   # feed disconnects that mean the token or client id no longer works
 
 
 # ----------------------------------------------------------------------------- helpers
+def token_expiry(token):
+    """Expiry (epoch seconds) of a Dhan access token, read from the 'exp' claim of its JWT payload; None when it
+    cannot be read. Nothing else is taken from the token, and nothing from it is logged."""
+    try:
+        part = str(token).split(".")[1]
+        raw = base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+        exp = float(json.loads(raw.decode("utf-8")).get("exp"))
+    except Exception:
+        return None
+    if exp > 1e11:                     # milliseconds
+        exp /= 1000.0
+    return exp if exp > 1e9 else None
+
+
+def hhmm_of(ts):
+    return ist_from_epoch(ts).strftime("%H:%M")
+
+
 def resolve_var(raw):
     """Value of a Dhan Cloud variable placeholder, or None when it was not substituted or is empty."""
     s = str(raw or "").strip()
@@ -3440,6 +3475,8 @@ class Runtime:
         self.cal = Calendar(c.HOLIDAYS)
         self.client_id = resolve_var(c.CLIENT_ID)
         self.token = resolve_var(c.ACCESS_TOKEN)
+        self.token_exp = token_expiry(self.token) if self.token else None
+        self.token_dead = ""           # why this run's access token stopped working ('' while it works)
         dv = as_bool(c.DRY_RUN_VAR)
         self.dry = bool(c.DRY_RUN) or dv is True
         self.var_trading = as_bool(c.TRADING_ENABLED_VAR)
@@ -3490,6 +3527,10 @@ class Runtime:
     def exit_reason(self, pos, ts, ltp):
         return ""
 
+    def max_hold_minutes(self):
+        """Longest a position stays open (its time stop); None when it is held until the square-off."""
+        return None
+
     def adopt_plan(self, pos):
         return None, None
 
@@ -3528,6 +3569,8 @@ class Runtime:
                    "set" if self.kill_url else "unset",
                    {None: "unset", True: "true", False: "false"}[as_bool(c.DRY_RUN_VAR)], c.DRY_RUN,
                    "set" if self.client_id else "MISSING", "set" if self.token else "MISSING")
+        if self.token:
+            rtlog.info("Access token: %s", self.token_note())
         rtlog.info("Risk: daily loss cap Rs %.0f, max %d entries a day, %d open, cooldown %g min, square-off %s",
                    float(c.DAILY_LOSS_CAP), int(c.MAX_ENTRIES_PER_DAY), int(c.MAX_OPEN_POSITIONS),
                    float(c.COOLDOWN_MINUTES), c.SQUARE_OFF_TIME)
@@ -3542,11 +3585,13 @@ class Runtime:
                            "starts; for local runs see README. Stopping.")
             return False
         from dhanhq import DhanContext, dhanhq
-        self.broker = Broker(dhanhq(DhanContext(self.client_id, self.token)), c)
+        self.broker = Broker(dhanhq(DhanContext(self.client_id, self.token)), c, now=self.clock.ts)
         r = self.broker.fund_limits()
         if not r.ok:
             rtlog.critical("Dhan API check failed: %s", r.short())
             if r.kind == "auth":
+                rtlog.critical("The access token is expired or invalid. Dhan Cloud renews it when you log in to "
+                               "Dhan Cloud: log in, then start the strategy again. Stopping.")
                 return False
         else:
             rtlog.info("Funds: available=%s", fmt(self.available_funds(r.data)))
@@ -3593,7 +3638,76 @@ class Runtime:
         if not self.dry:
             self.rebuild_state()
         self.check_kill_switches(at_start=True)
+        cut = self.token_entry_cutoff()
+        if cut is not None:
+            rtlog.warning("ACCESS TOKEN expires at %s, before this run's square-off at %s. %s. To avoid this, log in "
+                          "to Dhan Cloud before the strategy starts: Dhan Cloud renews the token at that login.",
+                          hhmm_of(self.token_exp), self.cfg.SQUARE_OFF_TIME,
+                          "New entries stop at %s, so that a position can still be closed in time" % hhmm_of(cut)
+                          if cut > self.clock.ts() else "No new entry today: a position could not be closed in time")
+            if cut <= self.clock.ts() and not self.positions:
+                rtlog.info("Nothing to do today with this token: stopping to save credits")
+                return False
         return True
+
+    # ------------------------------------------------------------ access token
+    def token_note(self):
+        if not self.token_exp:
+            return "expiry not readable from the token (Dhan tokens last at most 24 hours)"
+        left = (self.token_exp - self.clock.ts()) / 3600.0
+        when = ist_from_epoch(self.token_exp).strftime("%a %d %b %H:%M IST")
+        if left <= 0:
+            return "EXPIRED at %s" % when
+        return "valid until %s (%.1f h left)" % (when, left)
+
+    def token_entry_cutoff(self):
+        """Last moment (epoch s) a new position can be opened and still be closed, by its time stop or the
+        square-off, TOKEN_EXIT_MARGIN_SECONDS before the access token expires. None when the expiry is unknown
+        or comes after the square-off: then the token limits nothing."""
+        if not self.token_exp:
+            return None
+        latest = self.token_exp - TOKEN_EXIT_MARGIN_SECONDS
+        if self.epoch_at(self.squareoff) <= latest:
+            return None
+        hold = self.max_hold_minutes()
+        return latest - 60.0 * float(hold) if hold else 0.0
+
+    def token_dead_reason(self, ts):
+        """Why this run's access token no longer works ('' while it may still work). Dhan Cloud fills the token in
+        when a run starts, so a running strategy cannot get a new one."""
+        f = self.live.fatal
+        if f in TOKEN_FEED_CODES:
+            return "the market feed was closed with code %s (%s)" % (f, DISCONNECT_REASONS.get(f, ""))
+        b = self.broker
+        if b is None or not b.auth_streak:
+            return ""
+        if self.token_exp and ts >= self.token_exp:
+            return "it expired at %s and Dhan refuses it" % hhmm_of(self.token_exp)
+        if ts - b.auth_streak_since >= AUTH_DEAD_SECONDS:
+            return "Dhan has refused it for %.0f s" % (ts - b.auth_streak_since)
+        return ""
+
+    def on_token_dead(self, why):
+        """Nothing more can be done in this run: say so once, settle what is open and stop (saves credits)."""
+        self.token_dead = why
+        self.risk.halt("access token no longer valid")
+        rtlog.critical("ACCESS TOKEN no longer valid: %s. A running strategy keeps the token it started with, so "
+                       "this run can no longer read prices or send orders. Dhan Cloud renews the token when you log "
+                       "in: log in before the next run starts.", why)
+        for pos in list(self.positions.values()):
+            if self.dry:
+                px = pos.last_ltp or pos.entry_price
+                seen = hhmm_of(pos.last_ltp_ts) if pos.last_ltp_ts else "the entry"
+                pos.exit_price, pos.exit_ts = px, self.clock.ts()
+                self.on_closed(pos, "access token expired: booked at the last price seen (%.2f at %s), not a real "
+                                    "exit" % (px, seen))
+            else:
+                rtlog.critical("OPEN POSITION %s %s qty=%d @ %.2f: close it yourself in the Dhan app. Its exchange "
+                               "stop order %s stays until then; Dhan's intraday auto square-off is the last resort.",
+                               pos.side, pos.contract.label(), pos.order_qty, pos.entry_price,
+                               pos.sl_order_id or "(none)")
+        rtlog.warning("Stopping now: nothing more can be done with this token")
+        self.stop_flag = True
 
     def start_feed(self):
         c = self.cfg
@@ -3786,6 +3900,11 @@ class Runtime:
             if not self.data_seen_today():
                 rtlog.warning("No market data by %s: treating the market as closed today.", c.NO_DATA_CLOSED_AFTER)
                 self.stop_flag = True
+        if not self.token_dead:
+            why = self.token_dead_reason(ts)
+            if why:
+                self.on_token_dead(why)
+                return
         if self.live.fatal and not self.risk.halted:
             self.risk.halt("market feed fatal disconnect %s" % self.live.fatal)
         if self.broker is not None and self.broker.auth_failed and not self.risk.halted:
@@ -3806,6 +3925,8 @@ class Runtime:
             why = "trading halted: %s" % self.risk.halt_reason
         elif minute >= entry_end + int(c.CANDLE_MINUTES) + 1:      # (the last candle and any late bar are in)
             why = "entry window over at %s" % c.ENTRY_END
+        elif self.past_token_cutoff(self.clock.ts()):
+            why = "the access token expires at %s, too soon to close a new position" % hhmm_of(self.token_exp)
         else:
             return
         rtlog.info("Nothing more to do today (%s; no open position): stopping early to save credits", why)
@@ -3820,7 +3941,14 @@ class Runtime:
         enabled, why = self.kill_switch_state()
         if not enabled:
             return "kill switch: %s" % why
-        return self.risk.entry_block_reason(ts, len(self.positions))
+        block = self.risk.entry_block_reason(ts, len(self.positions))
+        if not block and self.past_token_cutoff(ts):
+            block = "the access token expires at %s, too soon to close a new position" % hhmm_of(self.token_exp)
+        return block
+
+    def past_token_cutoff(self, ts):
+        cut = self.token_entry_cutoff()
+        return cut is not None and ts > cut
 
     def margin_ok(self, contract, side, order_qty, price):
         """Live only: Dhan's margin calculator says the account can carry the order (unknown = go ahead)."""
@@ -3915,7 +4043,7 @@ class Runtime:
             return
         ltp, bid, ask = self.position_price(pos, ts)
         if ltp:
-            pos.last_ltp = ltp
+            pos.last_ltp, pos.last_ltp_ts = ltp, ts
         # near the stop: within 30 % of the entry-to-stop distance (then the stop order is polled every 0.5 s)
         band = 0.3 * abs(pos.entry_price - pos.sl_trigger) if pos.sl_trigger else 0.0
         near = ltp is not None and band > 0 and ((pos.long and ltp <= pos.sl_trigger + band) or
@@ -4362,6 +4490,9 @@ class CrudeOptions(Runtime):
         if pos.deadline_ts and ts >= pos.deadline_ts:
             return "time stop: %g min" % float(self.cfg.TIME_STOP_MINUTES)
         return ""
+
+    def max_hold_minutes(self):
+        return float(self.cfg.TIME_STOP_MINUTES) or None
 
     def units_for(self, contract, order_qty):
         c = self.cfg

@@ -456,6 +456,9 @@ class IndexOptions(Runtime):
             return "time stop: %g min" % float(self.cfg.TIME_STOP_MINUTES)
         return ""
 
+    def max_hold_minutes(self):
+        return float(self.cfg.TIME_STOP_MINUTES) or None
+
     def adopt_plan(self, pos):
         c = self.cfg
         est = self.charges.round_trip(pos.entry_price * pos.units, pos.entry_price * pos.units)

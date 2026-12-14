@@ -75,9 +75,10 @@ def _as_list(x):
 
 
 class Broker:
-    def __init__(self, dhan, cfg):
+    def __init__(self, dhan, cfg, now=time.time):
         self.dhan = dhan
         self.cfg = cfg
+        self.now = now                  # the strategy's clock (epoch seconds)
         http = dhan.dhan_http
         http.timeout = float(cfg.HTTP_TIMEOUT_SECONDS)
         self._wrap_parser(http)
@@ -89,7 +90,9 @@ class Broker:
             "other": RateLimiter(cfg.NON_TRADING_RATE_PER_SEC, burst=3),
         }
         self.calls = {k: 0 for k in self.lim}
-        self.auth_failed = False
+        self.auth_failed = False        # Dhan refused the token at least once in this run
+        self.auth_streak = 0            # refusals in a row, no call succeeding in between
+        self.auth_streak_since = 0.0    # when the current run of refusals started
         self.not_subscribed = False
         self.last_http_date = None
 
@@ -187,10 +190,17 @@ class Broker:
                         "http_status": -1}
             res = self._to_result(resp)
             if res.ok:
+                self.auth_streak = 0
                 return res
             if res.kind == "auth":
                 self.auth_failed = True
-                blog.critical("AUTH error from Dhan (%s). Token expired/invalid? New orders impossible.", res.short())
+                self.auth_streak += 1
+                if self.auth_streak == 1:       # once per run of refusals, not once per call
+                    self.auth_streak_since = self.now()
+                    blog.critical("AUTH error from Dhan (%s). Token expired/invalid? New orders impossible.",
+                                  res.short())
+                else:
+                    blog.debug("AUTH error again (%d in a row): %s", self.auth_streak, res.short())
                 return res
             if res.kind == "not_subscribed":
                 self.not_subscribed = True

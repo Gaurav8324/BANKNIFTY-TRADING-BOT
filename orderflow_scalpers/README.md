@@ -30,6 +30,18 @@ own recent history, with real option prices.
 3. **Credentials:** leave `CLIENT_ID = "{{CLIENT_ID}}"` and `ACCESS_TOKEN = "{{ACCESS_TOKEN}}"` exactly as they
    are. Dhan Cloud fills them in when the run starts. Never type a token into the file. The logs only say
    `set` or `MISSING`, never the value.
+   * **Log in to Dhan Cloud every trading morning, before 09:00.** Dhan tokens last at most 24 hours (SEBI's
+     retail-algo rules) and can't be extended. Dhan Cloud renews the token when you log in, and a running
+     strategy keeps the token it started with. After a morning login, one token covers the whole day, MCX
+     evening included. A token from an evening login runs out the next evening, in the middle of the crude
+     session.
+   * You don't need the access token on the *DhanHQ Trading APIs* page of web.dhan.co for Dhan Cloud. That
+     page is for programs you run elsewhere.
+   * Each run logs `Access token: valid until …` at start (read from the token's expiry field; the token itself
+     is never logged). If the token runs out before the run's square-off, the strategy logs a warning and takes
+     only trades it can close in time. If the token stops working mid-run, the strategy logs it once, books a
+     paper position at the last price seen (marked *not a real exit*) and stops. In live mode it names the
+     position for you to close in the Dhan app; the position's exchange stop order stays live.
 4. **Schedule (Mon–Fri):**
 
    | Strategy | Start | Stops by itself | Typical run |
@@ -58,6 +70,7 @@ own recent history, with real option prices.
 ```
 OF Index Options v1 | 2026-12-14 | mode=DRY_RUN (paper: no orders are sent)
 Variables: TRADING_ENABLED=unset(->enabled) KILL_SWITCH_URL=unset DRY_RUN=unset (file DRY_RUN=True) CLIENT_ID=set ACCESS_TOKEN=set
+Access token: valid until Tue 15 Dec 08:47 IST (23.6 h left)
 Risk: daily loss cap Rs 2000, max 2 entries a day, 1 open, cooldown 10 min, square-off 15:15
 NIFTY: index id=13 | future NIFTY Dec FUT id=... expiry 2026-12-29 | options expiry 2026-12-15, strikes every 50, lot 65
 NIFTY warm-up: 1875 bars (0 today), 375 candles, sigma 10.39, previous session POC 26482.50 VA 26340.00-26520.00
@@ -328,6 +341,15 @@ test checks the stock panel against them: 0 mismatches over more than 1,000 stoc
   stale. No data by the "closed" time is treated as a holiday, and the strategy stops.
 * **Rate limiting** per API category, with retries and backoff on rate-limit errors.
 * **No secrets.** Credentials only via Dhan Cloud placeholders; the token is never logged.
+* **Access token expiry.**
+  * At start, each run logs when its token expires.
+  * Entries stop early enough that a position can be closed by its time stop or the square-off 5 minutes
+    before the token expires. A run with no possible entry stops.
+  * A token Dhan stops accepting mid-run counts as gone when either of these happens:
+    * the feed closes with codes 807–810;
+    * Dhan refuses the token after its expiry time, or for 2 minutes in a row.
+  * Then the run reports it once, settles or names what is open (paper / live) and stops. It doesn't keep
+    calling Dhan for hours.
 * **Code scanner.** The files contain none of the constructs Dhan Cloud's code scanner rejects (a test checks
   this).
 
@@ -347,7 +369,7 @@ broker.py  orders.py       Dhan API wrapper with rate limits; order / stop / exi
 feed.py    data.py         WebSocket market feed; instrument master, history, expiries, calendar
 risk.py                    daily risk state
 tools/build_single_file.py merges each strategy and its modules into dist/
-tests/                     63 tests: whole simulated sessions against an offline fake Dhan, plus rule tests
+tests/                     70 tests: whole simulated sessions against an offline fake Dhan, plus rule tests
 research/                  datasets and backtests (not uploaded)
 ```
 
@@ -361,7 +383,10 @@ research/                  datasets and backtests (not uploaded)
 ## Sources
 
 * [DhanHQ API v2 documentation](https://dhanhq.co/docs/v2/): orders, market feed, market quote, history,
-  expired options, rate limits.
+  expired options, rate limits; [authentication](https://dhanhq.co/docs/v2/authentication/) (24-hour tokens,
+  API key and secret, renewal).
+* Dhan support: [maximum token validity](https://dhan.co/support/platforms/dhanhq-api/what-is-the-maximum-validity-of-an-api-access-token-in-dhan-apis/)
+  and [Dhan Cloud renews the token at your daily login](https://dhan.co/support/platforms/dhanhq-api/do-i-need-to-generate-an-access-token-manually/).
 * [MCX Crude Oil Mini options (Zerodha bulletin)](https://zerodha.com/marketintel/bulletin/376789/mcx-launches-crude-oil-mini-options-contracts-with-crude-oil-mini-10-barrels-futures-as-underlying):
   the options are on the 10-barrel future.
 * [aeron7/nifty-banknifty-intraday-data](https://github.com/aeron7/nifty-banknifty-intraday-data): the 1-minute

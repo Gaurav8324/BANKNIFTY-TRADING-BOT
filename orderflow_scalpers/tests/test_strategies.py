@@ -7,7 +7,9 @@ rejections, feed outages, replay mode, and the merged single files.
 """
 
 import ast
+import base64
 import importlib.util
+import json
 import logging
 import os
 import sys
@@ -484,6 +486,151 @@ def test_token_never_logged():
     day = index_day({"DRY_RUN": False, "ACCESS_TOKEN": "SECRET-TOKEN-123"})
     day.run(until="10:15")
     assert not any("SECRET-TOKEN-123" in r.getMessage() for r in day.cap.records)
+    tok = jwt(at(23, 0))
+    day = index_day({"DRY_RUN": False, "ACCESS_TOKEN": tok})
+    day.run(until="10:15")
+    assert day.cap.find("Access token: valid until")
+    assert not any(part in r.getMessage() for r in day.cap.records for part in tok.split("."))
+
+
+# ----------------------------------------------------------------------------- access token expiry
+def jwt(exp, ms=False):
+    """A token shaped like Dhan's (a JWT whose payload carries 'exp'); the signature is a dummy."""
+    def enc(d):
+        return base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
+    exp = int(exp * 1000) if ms else int(exp)
+    return "%s.%s.%s" % (enc({"typ": "JWT", "alg": "HS512"}),
+                         enc({"iss": "dhan", "exp": exp, "dhanClientId": "1000000001"}), "c2lnbmF0dXJl")
+
+
+def at(h, m):
+    return F.epoch_of(F.TEST_DAY, h * 60 + m)
+
+
+def token_dies_at(day, hhmm, feed_code=807):
+    """From hhmm on, every Dhan call is refused with DH-901 and the feed goes quiet (and, with feed_code, reports
+    that disconnect code), as when the run's token expires or is replaced."""
+    hh, mm = (int(x) for x in hhmm.split(":"))
+    dead_ts = at(hh, mm)
+    state = {"dead": False}
+
+    def kill(ts):
+        if ts >= dead_ts and not state["dead"]:
+            state["dead"] = True
+            if day.strat is not None and feed_code:
+                day.strat.live.fatal = feed_code
+    day.clock.hooks.append(kill)
+    for name in dir(day.sdk):
+        if name.startswith("_") or name in ("on_tick", "market", "clock", "calls"):
+            continue
+        fn = getattr(day.sdk, name)
+        if callable(fn):
+            def wrap(*a, _fn=fn, **k):
+                if state["dead"]:
+                    return F.fail("DH-901", "Client ID or user generated access token is invalid or expired.", 401)
+                return _fn(*a, **k)
+            setattr(day.sdk, name, wrap)
+    feed = day._hook
+    day._hook = lambda ts: None if state["dead"] else feed(ts)
+
+
+def end_minute(day):
+    return day.clock.now().strftime("%H:%M")
+
+
+def test_token_expiry_read_from_jwt():
+    exp = at(21, 8)
+    assert runtime.token_expiry(jwt(exp)) == exp
+    assert runtime.token_expiry(jwt(exp, ms=True)) == exp
+    assert runtime.token_expiry("SECRET-TOKEN-123") is None
+    assert runtime.token_expiry("a.b.c") is None
+    assert runtime.token_expiry("{{ACCESS_TOKEN}}") is None
+
+
+def test_token_expired_at_start_stops_at_once():
+    day = index_day()
+    day.sdk.get_fund_limits = lambda: F.fail("DH-901", "Client ID or user generated access token is invalid or "
+                                                       "expired.", 401)
+    day.run()
+    assert day.cap.find("Dhan API check failed")
+    assert day.cap.find("Dhan Cloud renews it when you log in")
+    assert not day.cap.find("ENTRY #")
+    assert end_minute(day) == "09:05"
+    assert day.sdk.calls.get("intraday", 0) == 0
+
+
+def test_token_expiring_before_squareoff_limits_entries():
+    # an evening login the day before: the token runs out at 21:08, inside the crude session
+    day = crude_day({"ACCESS_TOKEN": jwt(at(21, 8))})
+    day.run()
+    assert_clean(day)
+    assert day.cap.find("Access token: valid until Mon 14 Dec 21:08 IST")
+    assert day.cap.find("ACCESS TOKEN expires at 21:08, before this run's square-off at 23:00. New entries stop at "
+                        "19:03")
+    assert not trades(day)                    # its usual 20:00 entry could not be closed before 21:08
+    assert day.cap.find("Nothing more to do today (the access token expires at 21:08")
+    assert "19:03" <= end_minute(day) <= "19:05"
+
+
+def test_token_dies_with_paper_position_open():
+    day = crude_day()
+    token_dies_at(day, "21:00")
+    day.run()
+    t = trades(day)
+    assert len(t) == 1 and t[0].reason.startswith("access token expired: booked at the last price seen")
+    assert t[0].reason.endswith("not a real exit")
+    assert day.cap.find("ACCESS TOKEN no longer valid: the market feed was closed with code 807")
+    assert end_minute(day) == "21:00"         # stops at once instead of running on without prices
+    assert len(day.cap.find("AUTH error")) <= 1
+    assert day.cap.find("EOD SUMMARY")
+
+
+def test_token_refused_with_live_position_open():
+    # no feed code and an expiry that has not passed (e.g. the token was replaced): two minutes of refusals
+    day = crude_day({"DRY_RUN": False, "ACCESS_TOKEN": jwt(at(23, 59))})
+    token_dies_at(day, "21:00", feed_code=None)
+    day.run()
+    assert day.cap.find("ACCESS TOKEN no longer valid: Dhan has refused it for 120 s")
+    assert day.cap.find("OPEN POSITION BUY CRUDEOILM")
+    assert day.cap.find("close it yourself in the Dhan app")
+    assert day.strat.positions                # left to its exchange stop and to the trader
+    assert day.cap.find("Position still open at the EOD report")
+    assert end_minute(day) <= "21:03"
+    assert len(day.cap.find("AUTH error")) == 1      # once, not once per call
+
+
+def test_token_dead_reason_rules():
+    # (a run is normally over before its token's known expiry; a position adopted after a restart can outlive it)
+    day = crude_day({"ACCESS_TOKEN": jwt(at(21, 0))}, start="20:50")
+    with F.patched(day.ns, day.clock, day.sdk, day.master):
+        strat = day.cls(day.ns.build_config(day.config, day.overrides))
+
+    class Refusals:
+        auth_streak = 1
+        auth_streak_since = at(20, 59)
+    strat.broker = Refusals()
+    assert strat.token_dead_reason(at(21, 0)) == "it expired at 21:00 and Dhan refuses it"
+    assert strat.token_dead_reason(at(20, 59) + 30) == ""          # 30 s of refusals before the expiry: not yet
+    Refusals.auth_streak = 0
+    assert strat.token_dead_reason(at(21, 5)) == ""                # nothing refused: keep going
+    strat.live.fatal = 806                                         # Data API not subscribed: not a token problem
+    assert strat.token_dead_reason(at(21, 5)) == ""
+    strat.live.fatal = 809
+    assert strat.token_dead_reason(at(21, 5)).startswith("the market feed was closed with code 809")
+    strat.token_exp = None                                         # expiry unknown: two minutes of refusals
+    strat.live.fatal = None
+    Refusals.auth_streak = 3
+    assert strat.token_dead_reason(at(20, 59) + 119) == ""
+    assert strat.token_dead_reason(at(20, 59) + 120) == "Dhan has refused it for 120 s"
+
+
+def test_stock_token_too_short_for_the_day_stops_at_start():
+    day = stock_day({"ACCESS_TOKEN": jwt(at(14, 0))}, start="09:00")
+    day.run()
+    assert day.cap.find("ACCESS TOKEN expires at 14:00, before this run's square-off at 15:15. No new entry today")
+    assert day.cap.find("Nothing to do today with this token")
+    assert end_minute(day) == "09:00"
+    assert not trades(day)
 
 
 def test_holiday_does_nothing():

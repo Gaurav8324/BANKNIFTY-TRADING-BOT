@@ -41,7 +41,7 @@ class Position:
     __slots__ = ("no", "key", "contract", "side", "order_qty", "units", "entry_price", "entry_ts",
                  "entry_order_id", "entry_tag", "sl_order_id", "sl_trigger", "sl_limit", "target", "status",
                  "exit_price", "exit_ts", "exit_reason", "last_poll_ts", "triggered_ts", "adopted", "deadline_ts",
-                 "meta", "last_ltp")
+                 "meta", "last_ltp", "last_ltp_ts")
 
     def __init__(self, no, key, contract, side, order_qty, units, entry_price, entry_ts, entry_order_id="",
                  entry_tag=""):
@@ -63,6 +63,7 @@ class Position:
         self.deadline_ts = 0.0
         self.meta = {}
         self.last_ltp = None
+        self.last_ltp_ts = 0.0
 
     @property
     def long(self):
