@@ -330,6 +330,30 @@ def test_stock_fallback_pick_after_rejection():
     assert len(trades(day)) == 1
 
 
+def test_stock_symbols_matched_like_dhans_master():
+    # Dhan's detailed master: symbol in UNDERLYING_SYMBOL, company name in SYMBOL_NAME (a live run found only 2 of
+    # the NIFTY 500 when the lookup used SYMBOL_NAME)
+    specs, master = F.build_universe()
+    m = runtime.InstrumentMaster(master)
+    con = m.equity("STK03")
+    assert con is not None and con.symbol == "STK03" and con.underlying == "STK03" and con.segment == "NSE_EQ"
+    old = master.copy()                       # a master with the symbol in SYMBOL_NAME still works
+    eq = old["INSTRUMENT"] == "EQUITY"
+    old.loc[eq, "SYMBOL_NAME"] = old.loc[eq, "UNDERLYING_SYMBOL"]
+    old.loc[eq, "UNDERLYING_SYMBOL"] = ""
+    assert runtime.InstrumentMaster(old).equity("STK03").security_id == con.security_id
+    day = stock_day()
+    day.run(until="09:20")
+    assert day.cap.find("Universe: 30 stocks from UNIVERSE_SYMBOLS")
+
+
+def test_stock_too_few_symbols_found_stops():
+    day = stock_day({"UNIVERSE_SYMBOLS": ["STK%02d" % k for k in range(30)] + ["NOPE%02d" % k for k in range(20)]})
+    day.run()
+    assert day.cap.find("Only 30 of 50 listed stocks found in the instrument master")
+    assert not trades(day)
+
+
 def test_stock_late_start_reads_today_from_history():
     day = stock_day({"DRY_RUN": True}, start="10:40")
     day.run()

@@ -316,6 +316,11 @@ class StockSelector(Runtime):
         if not self.stocks:
             log.critical("No stock to trade: check UNIVERSE")
             return False
+        if len(missing) > len(syms) // 4:
+            # a top 5 out of a fraction of the list is not the strategy that was tested: better no trade
+            log.critical("Only %d of %d listed stocks found in the instrument master: the selection would not be "
+                         "the tested one. Stopping (please send this log).", len(self.stocks), len(syms))
+            return False
         return True
 
     def subscriptions(self):

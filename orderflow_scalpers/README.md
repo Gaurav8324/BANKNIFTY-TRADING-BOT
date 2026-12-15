@@ -369,7 +369,7 @@ broker.py  orders.py       Dhan API wrapper with rate limits; order / stop / exi
 feed.py    data.py         WebSocket market feed; instrument master, history, expiries, calendar
 risk.py                    daily risk state
 tools/build_single_file.py merges each strategy and its modules into dist/
-tests/                     70 tests: whole simulated sessions against an offline fake Dhan, plus rule tests
+tests/                     72 tests: whole simulated sessions against an offline fake Dhan, plus rule tests
 research/                  datasets and backtests (not uploaded)
 ```
 

@@ -360,8 +360,10 @@ def build_universe(n_stocks=30):
         base = 400.0 + 97.0 * k
         specs.append(Spec(sid, "NSE_EQ", "stock", base=base, vol=0.018, shares=int(4.0e6 / base), shape=stock_shape(k),
                           seed=100 + k))
-        row(EXCH_ID="NSE", SEGMENT="E", SECURITY_ID=sid, INSTRUMENT="EQUITY", SYMBOL_NAME=sym,
-            DISPLAY_NAME="%s Ltd" % sym, LOT_SIZE=1, TICK_SIZE=5.0, SERIES="EQ")
+        # as in Dhan's detailed master: the trading symbol in UNDERLYING_SYMBOL, the company name in SYMBOL_NAME
+        row(EXCH_ID="NSE", SEGMENT="E", SECURITY_ID=sid, INSTRUMENT="EQUITY", UNDERLYING_SYMBOL=sym,
+            SYMBOL_NAME="%s INDUSTRIES LIMITED" % sym, DISPLAY_NAME="%s Ltd" % sym, LOT_SIZE=1, TICK_SIZE=5.0,
+            SERIES="EQ")
         if k < 20:
             row(EXCH_ID="NSE", SEGMENT="D", SECURITY_ID=90000 + k, INSTRUMENT="FUTSTK", UNDERLYING_SECURITY_ID=sid,
                 UNDERLYING_SYMBOL=sym, SYMBOL_NAME="%s-DEC2026-FUT" % sym, LOT_SIZE=500,

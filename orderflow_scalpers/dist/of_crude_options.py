@@ -1961,9 +1961,16 @@ class InstrumentMaster:
             lot = int(float(row["LOT_SIZE"]))
         except (TypeError, ValueError):
             lot = 1
-        und = str(row["UNDERLYING_SYMBOL"]) if seg not in ("IDX_I", "NSE_EQ") else str(row["SYMBOL_NAME"])
+        name = str(row["SYMBOL_NAME"])
+        if seg == "NSE_EQ":
+            # Dhan's detailed master keeps a stock's trading symbol (RELIANCE) in UNDERLYING_SYMBOL and its
+            # company name (RELIANCE INDUSTRIES LTD) in SYMBOL_NAME
+            name = str(row["UNDERLYING_SYMBOL"]) or name
+            und = name
+        else:
+            und = str(row["UNDERLYING_SYMBOL"]) if seg != "IDX_I" else name
         opt = str(row["OPTION_TYPE"]) if str(row["OPTION_TYPE"]) in ("CE", "PE") else ""
-        return Contract(str(row["SECURITY_ID"]), seg, str(row["INSTRUMENT"]), str(row["SYMBOL_NAME"]),
+        return Contract(str(row["SECURITY_ID"]), seg, str(row["INSTRUMENT"]), name,
                         str(row["DISPLAY_NAME"]), und or str(row["SYMBOL_NAME"]), lot,
                         normalise_tick(row["TICK_SIZE"]), exp, strike, opt, str(row["SERIES"]))
 
@@ -2018,7 +2025,11 @@ class InstrumentMaster:
         return None if rows.empty else self.contract(rows.iloc[0])
 
     def equity(self, symbol):
-        rows = self.rows("NSE", "EQUITY", symbol=symbol)
+        """NSE stock by trading symbol. Dhan's detailed master has it in UNDERLYING_SYMBOL (SYMBOL_NAME holds the
+        company name); SYMBOL_NAME is tried too, for masters that put the symbol there."""
+        rows = self.rows("NSE", "EQUITY", underlying=symbol)
+        if rows.empty:
+            rows = self.rows("NSE", "EQUITY", symbol=symbol)
         if "SERIES" in rows and (rows["SERIES"] == "EQ").any():
             rows = rows[rows["SERIES"] == "EQ"]
         return None if rows.empty else self.contract(rows.iloc[0])
