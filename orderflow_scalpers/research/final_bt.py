@@ -36,7 +36,7 @@ import index_bt as IB  # noqa: E402
 from data import int_day, to_minute, us_dst  # noqa: E402
 from ofcore import CHARGE_RATES, Charges, bs_price  # noqa: E402
 from rules import (candle_flow, confirm_ok, flow_signal, in_windows, market_side, momentum_setup,  # noqa: E402
-                   option_right, parse_windows, premium_bar_exit, premium_plan, slip_price, stock_candidates,
+                   option_right, parse_windows, premium_bar_exit, premium_plan, slip_price, stock_candidates, trade_budget,
                    stock_pick, stock_trade, summarize)
 from stock_bt import Panel  # noqa: E402
 
@@ -177,7 +177,8 @@ def index_run(data, names=None, mode=None, confirm=True):
         if confirm and partner and not confirm_ok(sig.side, flows[partner].get((day, end)),
                                                   float(IX.CONFIRM_Z_MIN), float(IX.CONFIRM_CVD_MIN)):
             continue
-        t, why = index_trade(name, sig.side, day, end, cap + pday.get(day, 0.0), mode, bars, spot, vix, cal)
+        t, why = index_trade(name, sig.side, day, end, trade_budget(cap + pday.get(day, 0.0), IX.MAX_RISK_PER_TRADE),
+                             mode, bars, spot, vix, cal)
         if t is None:
             skipped[why] = skipped.get(why, 0) + 1
             continue

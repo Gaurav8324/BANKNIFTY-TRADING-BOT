@@ -1110,7 +1110,15 @@ def parse_windows(text):
 # --------------------------------------------------------------------------- #
 # option premium exits
 # --------------------------------------------------------------------------- #
-def premium_plan(fill, short, target_pct, stop_pct, min_stop_pct, budget, units, est_charges, tick):
+def trade_budget(day_budget, per_trade):
+    """Loss budget of one trade: the day's remaining budget, capped at per_trade rupees when that is > 0."""
+    day_budget = max(0.0, float(day_budget))
+    per_trade = float(per_trade or 0)
+    return min(day_budget, per_trade) if per_trade > 0 else day_budget
+
+
+def premium_plan(fill, short, target_pct, stop_pct, min_stop_pct, budget, units, est_charges, tick,
+                 budget_label="daily budget"):
     """(stop, target, note) of an option position entered at `fill`, or (None, None, reason) when the remaining
     daily loss budget only allows a stop tighter than min_stop_pct of the premium.
 
@@ -1122,7 +1130,7 @@ def premium_plan(fill, short, target_pct, stop_pct, min_stop_pct, budget, units,
     if budget is not None and units > 0:
         room = (float(budget) - float(est_charges)) / float(units)
         if room < dist:
-            dist, note = room, "daily budget Rs %.0f" % budget
+            dist, note = room, "%s Rs %.0f" % (budget_label, budget)
     if dist <= 0 or dist < fill * min_stop_pct - 1e-9:
         return None, None, ("stop %.2f (%.1f%% of premium) would be tighter than %.0f%% (budget Rs %.0f)"
                             % (max(dist, 0.0), 100.0 * max(dist, 0.0) / fill if fill else 0.0,
@@ -3913,9 +3921,11 @@ class Runtime:
         c = self.cfg
         if ts - self.last_health >= 300:
             self.last_health = ts
-            rtlog.info("HEALTH feed=%s ltt_offset=%s positions=%s day net=%+.0f api calls %s %s",
+            mtm = sum(p.mtm(p.last_ltp) for p in self.positions.values() if p.last_ltp)
+            rtlog.info("HEALTH feed=%s ltt_offset=%s positions=%s day net=%+.0f%s api calls %s %s",
                        "up" if self.live.connected else "DOWN", self.live.ltt_offset,
                        ",".join(self.positions) or "none", self.risk.realized_net(),
+                       " (open %+.0f)" % mtm if self.positions else "",
                        self.broker.calls if self.broker else {}, self.health_extra())
         if (not self.closed_checked and minute_of(now) >= to_minute(c.NO_DATA_CLOSED_AFTER)
                 and ts - self.live_from_ts >= NO_DATA_GRACE_SECONDS):

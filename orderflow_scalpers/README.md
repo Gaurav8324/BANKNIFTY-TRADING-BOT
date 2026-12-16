@@ -334,6 +334,11 @@ test checks the stock panel against them: 0 mismatches over more than 1,000 stoc
   stop whose limit doesn't fill is chased with a marketable order after 3 s.
 * **Daily loss cap.** Realised plus open MTM plus estimated charges; each option stop is cut to the remaining
   budget.
+* **Per-trade cap (index options).** `MAX_RISK_PER_TRADE = 1300`: one trade's stop may lose at most ₹1,300, so a
+  single loser cannot use the whole ₹2,000 day (on 16 Dec 2026 one sold call did). A trade whose capped stop would
+  be tighter than `MIN_STOP_PCT` (10 %) of the premium is skipped. Backtest as configured: 597 trades, 54.3 % won,
+  PF 1.24, max drawdown ₹17.4k (₹20.7k without the cap); out of sample ₹+19.8k (₹+14.1k without). HEALTH lines
+  show the open position's P&L as `(open ...)`.
 * **Restart recovery.** After a restart, a strategy rebuilds the day from its own tagged orders (entries made,
   charges, last exit), adopts its open position and places a stop if none is live.
 * **Kill switches.** `TRADING_ENABLED`, `KILL_SWITCH_URL` and Dhan's account kill switch (see above).
@@ -369,7 +374,7 @@ broker.py  orders.py       Dhan API wrapper with rate limits; order / stop / exi
 feed.py    data.py         WebSocket market feed; instrument master, history, expiries, calendar
 risk.py                    daily risk state
 tools/build_single_file.py merges each strategy and its modules into dist/
-tests/                     72 tests: whole simulated sessions against an offline fake Dhan, plus rule tests
+tests/                     76 tests: whole simulated sessions against an offline fake Dhan, plus rule tests
 research/                  datasets and backtests (not uploaded)
 ```
 

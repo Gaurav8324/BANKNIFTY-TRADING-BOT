@@ -127,7 +127,8 @@ def reversal_market():
 
 def test_index_live_stop_loss():
     market, master = reversal_market()
-    day = index_day({"DRY_RUN": False, "MAX_ENTRIES_PER_DAY": 1}, market=market, master=master)
+    day = index_day({"DRY_RUN": False, "MAX_ENTRIES_PER_DAY": 1, "MAX_RISK_PER_TRADE": 0}, market=market,
+                    master=master)
     day.run()
     assert_clean(day)
     t = trades(day)
@@ -667,3 +668,27 @@ def test_holiday_does_nothing():
 if __name__ == "__main__":
     logging.basicConfig(level=logging.WARNING)
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_index_per_trade_cap_limits_the_stop():
+    market, master = reversal_market()
+    day = index_day({"DRY_RUN": True, "MIN_STOP_PCT": 1.0, "MAX_RISK_PER_TRADE": 300.0, "MAX_ENTRIES_PER_DAY": 1},
+                    market=market, master=master)
+    day.run()
+    assert_clean(day)
+    assert day.cap.find("Per trade: risk at most Rs 300")
+    t = trades(day)
+    assert len(t) == 1 and t[0].reason == "stop-loss hit"
+    assert day.cap.find("per-trade cap Rs 300")
+    # the synthetic slide gaps through the stop, so the loss overshoots Rs 300 a little, but stays far from the
+    # whole Rs 2,000 day budget the stop would have used without the cap
+    assert -600 < t[0].net < 0
+
+
+def test_index_health_shows_open_pnl():
+    day = index_day({"DRY_RUN": True})
+    day.run()
+    assert_clean(day)
+    held = [h for h in day.cap.find("HEALTH") if "positions=NIFTY" in h]
+    assert held and all("(open " in h for h in held), held[:2]
+    assert not [h for h in day.cap.find("HEALTH") if "positions=none" in h and "(open " in h]

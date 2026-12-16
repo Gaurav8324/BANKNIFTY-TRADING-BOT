@@ -622,9 +622,11 @@ class Runtime:
         c = self.cfg
         if ts - self.last_health >= 300:
             self.last_health = ts
-            rtlog.info("HEALTH feed=%s ltt_offset=%s positions=%s day net=%+.0f api calls %s %s",
+            mtm = sum(p.mtm(p.last_ltp) for p in self.positions.values() if p.last_ltp)
+            rtlog.info("HEALTH feed=%s ltt_offset=%s positions=%s day net=%+.0f%s api calls %s %s",
                        "up" if self.live.connected else "DOWN", self.live.ltt_offset,
                        ",".join(self.positions) or "none", self.risk.realized_net(),
+                       " (open %+.0f)" % mtm if self.positions else "",
                        self.broker.calls if self.broker else {}, self.health_extra())
         if (not self.closed_checked and minute_of(now) >= to_minute(c.NO_DATA_CLOSED_AFTER)
                 and ts - self.live_from_ts >= NO_DATA_GRACE_SECONDS):

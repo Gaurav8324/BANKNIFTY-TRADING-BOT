@@ -84,6 +84,9 @@ MAX_OPEN_POSITIONS = 1
 MAX_ENTRIES_PER_DAY = 2
 COOLDOWN_MINUTES = 10              # after an exit
 DAILY_LOSS_CAP = 2000.0            # Rs: realised + open MTM + estimated charges
+MAX_RISK_PER_TRADE = 1300.0        # Rs, >0: one trade's stop may lose at most this (charges included), so one
+                                   #     trade cannot take the whole day's cap; 0 = the remaining day budget.
+                                   #     Backtest: lower drawdown (17.4k vs 20.7k) and better out of sample
 MAX_SPREAD_PCT = 1.0               # option (ask - bid) at most this % of its mid price
 CHECK_MARGIN = True                # live: ask Dhan's margin calculator before selling an option
 KILL_SWITCH_EXITS = True           # a kill switch also closes open positions
@@ -144,7 +147,7 @@ _CONFIG = {    # every CONFIG setting above, by name (tests check this list is c
     "TAPE_VETO_SHARE": TAPE_VETO_SHARE, "TARGET_PCT": TARGET_PCT, "STOP_PCT": STOP_PCT,
     "MIN_STOP_PCT": MIN_STOP_PCT, "TIME_STOP_MINUTES": TIME_STOP_MINUTES, "MAX_OPEN_POSITIONS": MAX_OPEN_POSITIONS,
     "MAX_ENTRIES_PER_DAY": MAX_ENTRIES_PER_DAY, "COOLDOWN_MINUTES": COOLDOWN_MINUTES,
-    "DAILY_LOSS_CAP": DAILY_LOSS_CAP, "MAX_SPREAD_PCT": MAX_SPREAD_PCT, "CHECK_MARGIN": CHECK_MARGIN,
+    "DAILY_LOSS_CAP": DAILY_LOSS_CAP, "MAX_RISK_PER_TRADE": MAX_RISK_PER_TRADE, "MAX_SPREAD_PCT": MAX_SPREAD_PCT, "CHECK_MARGIN": CHECK_MARGIN,
     "KILL_SWITCH_EXITS": KILL_SWITCH_EXITS, "ENTRY_FILL_TIMEOUT_SECONDS": ENTRY_FILL_TIMEOUT_SECONDS,
     "SL_LIMIT_BUFFER_PCT": SL_LIMIT_BUFFER_PCT, "SL_LIMIT_BUFFER_MIN_TICKS": SL_LIMIT_BUFFER_MIN_TICKS,
     "STOP_POLL_SECONDS": STOP_POLL_SECONDS, "POSITION_RECONCILE_SECONDS": POSITION_RECONCILE_SECONDS,
@@ -172,7 +175,7 @@ from data import (atm_strike, choose_expiry, day_int, expiry_pattern, expiry_ran
 from feed import REQ_FULL, REQ_TICKER
 from ofcore import FlowEngine
 from rules import (candle_flow, confirm_ok, flow_signal, momentum_setup, option_right, premium_bar_exit,
-                   premium_plan, slip_price, summarize, summary_line)
+                   premium_plan, slip_price, summarize, summary_line, trade_budget)
 from runtime import FlowBars, Runtime, calendar_span, fmt, run_strategy
 
 log = logging.getLogger("ofs.index")
@@ -231,7 +234,10 @@ class IndexOptions(Runtime):
                 "order), time stop %g min, option tape: %s" % (
                     self.mode, int(c.LOTS), "PE on bullish / CE on bearish" if self.mode == "SELL" else
                     "CE on bullish / PE on bearish", max(1, int(c.OPTION_MIN_DAYS_TO_EXPIRY)), c.ENTRY_START,
-                    c.ENTRY_END, float(c.TARGET_PCT), float(c.STOP_PCT), float(c.TIME_STOP_MINUTES), self.tape_mode)]
+                    c.ENTRY_END, float(c.TARGET_PCT), float(c.STOP_PCT), float(c.TIME_STOP_MINUTES), self.tape_mode),
+                "Per trade: risk at most %s (a trade is skipped when that only allows a stop tighter than %g%% of the "
+                "premium)" % ("Rs %.0f" % float(c.MAX_RISK_PER_TRADE) if float(c.MAX_RISK_PER_TRADE or 0) > 0
+                              else "the day's remaining budget", float(c.MIN_STOP_PCT))]
 
     def master_keep(self, df):
         names = set(self.names)
@@ -387,8 +393,8 @@ class IndexOptions(Runtime):
         def plan(fill):
             est = self.charges.round_trip(fill * qty, fill * qty)
             return premium_plan(fill, short, float(c.TARGET_PCT) / 100.0, float(c.STOP_PCT) / 100.0,
-                                float(c.MIN_STOP_PCT) / 100.0, self.risk.remaining_budget(), qty, est,
-                                con.tick_size)
+                                float(c.MIN_STOP_PCT) / 100.0, self.trade_budget(), qty, est,
+                                con.tick_size, self.budget_label())
         pos = self.open_position(u.name, con, side, qty, qty, plan,
                                  "%s %s %s (index %.2f) | tape %s" % (sig.kind, sig.side, sig.level, spot, tape_note),
                                  {"note": "%s %s" % (sig.side, sig.level)})
@@ -463,10 +469,19 @@ class IndexOptions(Runtime):
         c = self.cfg
         est = self.charges.round_trip(pos.entry_price * pos.units, pos.entry_price * pos.units)
         stop, target, _ = premium_plan(pos.entry_price, not pos.long, float(c.TARGET_PCT) / 100.0,
-                                       float(c.STOP_PCT) / 100.0, 0.0, self.risk.remaining_budget() + est, pos.units,
+                                       float(c.STOP_PCT) / 100.0, 0.0, self.trade_budget() + est, pos.units,
                                        est, pos.tick)
         pos.deadline_ts = pos.entry_ts + 60.0 * float(c.TIME_STOP_MINUTES)
         return stop, target
+
+    def trade_budget(self):
+        """Loss one new trade may take: the day's remaining budget, at most MAX_RISK_PER_TRADE."""
+        return trade_budget(self.risk.remaining_budget(), self.cfg.MAX_RISK_PER_TRADE)
+
+    def budget_label(self):
+        day = self.risk.remaining_budget()
+        cap = float(self.cfg.MAX_RISK_PER_TRADE or 0)
+        return "per-trade cap" if 0 < cap < day else "daily budget"
 
     def health_extra(self):
         return "| bars " + " ".join("%s feed %d api %d skipped %d" % (u.name, u.bars.counts["feed"],
@@ -575,7 +590,8 @@ class IndexOptions(Runtime):
                 continue
             spot = sb[2] if sb[1] == end else sb[5]
             right = option_right(sig.side, mode)
-            t = self.replay_trade(book, u, day, end, spot, right, mode, cap + pday.get(day, 0.0))
+            t = self.replay_trade(book, u, day, end, spot, right, mode,
+                                  trade_budget(cap + pday.get(day, 0.0), c.MAX_RISK_PER_TRADE))
             if t is None:
                 continue
             t.update({"inst": name, "side": sig.side})

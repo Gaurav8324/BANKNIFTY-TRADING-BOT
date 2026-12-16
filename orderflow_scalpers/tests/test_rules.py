@@ -370,3 +370,25 @@ def test_live_stock_features_equal_the_backtest_panel():
             st.add_day(m, *arr)
     assert checked > 1000
     assert not bad, bad[:10]
+
+
+def test_trade_budget_caps_one_trade():
+    from rules import trade_budget
+    assert trade_budget(2000.0, 1300.0) == 1300.0          # a fresh day: one trade risks at most Rs 1,300
+    assert trade_budget(700.0, 1300.0) == 700.0            # never more than what is left of the day
+    assert trade_budget(2000.0, 0) == 2000.0               # 0 = off
+    assert trade_budget(-50.0, 1300.0) == 0.0
+
+
+def test_premium_plan_with_per_trade_cap_16_dec_trade():
+    """16 Dec paper trade: SELL NIFTY 25750 CE @ 193.70, 65 qty, ~Rs 78 charges. With the whole Rs 2,000 day budget
+    the stop sat at 223.25 (lost Rs 2,012); with a Rs 1,300 cap the stop would be 9.7% away, tighter than the 10%
+    minimum, so the trade is skipped."""
+    from rules import premium_plan
+    stop, target, note = premium_plan(193.70, True, 0.25, 0.25, 0.10, 2000.0, 65, 78.0, 0.05)
+    assert stop == 223.25
+    stop, target, note = premium_plan(193.70, True, 0.25, 0.25, 0.10, 1300.0, 65, 78.0, 0.05, "per-trade cap")
+    assert stop is None and "tighter than 10%" in note
+    stop, target, note = premium_plan(150.0, True, 0.25, 0.25, 0.10, 1300.0, 65, 70.0, 0.05, "per-trade cap")
+    assert stop == round(150 + (1300 - 70) / 65, 1) or abs(stop - (150 + (1300 - 70) / 65)) < 0.05
+    assert "per-trade cap Rs 1300" in note
