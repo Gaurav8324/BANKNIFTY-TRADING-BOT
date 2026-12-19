@@ -403,6 +403,7 @@ class FakeDhan:
         self.reject_next = 0
         self.quote_error = False        # True: every Market Quote call is refused with a rate-limit error
         self.kill_switch = "DEACTIVATE"
+        self.carry = []                 # positions carried in from the previous day: {securityId, netQty, costPrice}
         clock.hooks.append(self.on_tick)
 
     def _count(self, name):
@@ -456,10 +457,15 @@ class FakeDhan:
     def get_positions(self):
         self._count("positions")
         agg = {}
+        for c in self.carry:
+            agg[(str(c["securityId"]), "MARGIN")] = {"bq": 0, "sq": 0, "bv": 0.0, "sv": 0.0, "seg": "NSE_FNO",
+                                                    "cf": int(c["netQty"]), "cost": float(c["costPrice"])}
         for o in self.orders.values():
             if o["orderStatus"] != "TRADED":
                 continue
-            a = agg.setdefault(o["securityId"], {"bq": 0, "sq": 0, "bv": 0.0, "sv": 0.0, "seg": o["exchangeSegment"]})
+            a = agg.setdefault((o["securityId"], o["productType"]),
+                               {"bq": 0, "sq": 0, "bv": 0.0, "sv": 0.0, "seg": o["exchangeSegment"], "cf": 0,
+                                "cost": 0.0})
             if o["transactionType"] == "BUY":
                 a["bq"] += o["filledQty"]
                 a["bv"] += o["filledQty"] * o["averageTradedPrice"]
@@ -467,13 +473,16 @@ class FakeDhan:
                 a["sq"] += o["filledQty"]
                 a["sv"] += o["filledQty"] * o["averageTradedPrice"]
         out = []
-        for sid, a in agg.items():
-            closed = min(a["bq"], a["sq"])
+        for (sid, product), a in agg.items():
+            bq, bv = a["bq"] + a["cf"], a["bv"] + a["cf"] * a["cost"]
+            closed = min(bq, a["sq"])
             real = 0.0
             if closed:
-                real = (a["sv"] / a["sq"] - a["bv"] / a["bq"]) * closed
-            out.append({"securityId": sid, "exchangeSegment": a["seg"], "productType": "INTRADAY",
-                        "netQty": a["bq"] - a["sq"], "buyQty": a["bq"], "sellQty": a["sq"], "realizedProfit": real})
+                real = (a["sv"] / a["sq"] - bv / bq) * closed
+            out.append({"securityId": sid, "exchangeSegment": a["seg"], "productType": product,
+                        "netQty": bq - a["sq"], "buyQty": a["bq"], "sellQty": a["sq"], "realizedProfit": real,
+                        "carryForwardBuyQty": a["cf"], "costPrice": a["cost"] if a["cf"] else
+                        (a["bv"] / a["bq"] if a["bq"] else 0.0)})
         return ok(out)
 
     def get_order_list(self):
@@ -627,8 +636,25 @@ class FakeDhan:
     def expiry_list(self, *args, **kwargs):
         return fail("DH-907", "not in the test")
 
-    def option_chain(self, *args, **kwargs):
-        return fail("DH-907", "not in the test")
+    def option_chain(self, under_security_id, under_exchange_segment, expiry):
+        """Dhan's /optionchain shape: {"data": {"last_price", "oc": {"<strike>.000000": {"ce": {...}, "pe": ...}}}}"""
+        self._count("chain")
+        exp = date.fromisoformat(str(expiry)[:10])
+        now = self.clock.ts()
+        oc = {}
+        for spec in self.market.specs.values():
+            if spec.kind != "opt" or spec.parent != str(under_security_id) or spec.expiry != exp:
+                continue
+            p, bid, ask = self.market.quote(spec.sid, now)
+            if p is None:
+                continue
+            row = oc.setdefault("%.6f" % spec.strike, {})
+            row[spec.right.lower()] = {"last_price": p, "top_bid_price": bid, "top_ask_price": ask,
+                                       "security_id": int(spec.sid), "oi": 0, "volume": 1000}
+        if not oc:
+            return fail("DH-905", "no option chain for this expiry")
+        spot = self.market.price_at(str(under_security_id), now)
+        return ok({"data": {"last_price": spot, "oc": oc}, "status": "success"})
 
 
 # ----------------------------------------------------------------------------- feed
@@ -679,9 +705,9 @@ class FakeFeed:
             self.cum[ck] += float(v[i]) / 4.0
             ltt = int(ts) + LTT_SHIFT
             if mode == 15:
-                pkts.append({"code": 2, "segment": seg, "security_id": sid, "ltp": px, "ltt": ltt})
+                pkts.append({"pkt": 2, "segment": seg, "security_id": sid, "ltp": px, "ltt": ltt})
                 continue
-            p = {"code": 4 if mode == 17 else 8, "segment": seg, "security_id": sid, "ltp": px, "ltq": 1, "ltt": ltt,
+            p = {"pkt": 4 if mode == 17 else 8, "segment": seg, "security_id": sid, "ltp": px, "ltq": 1, "ltt": ltt,
                  "atp": px, "volume": int(self.cum[ck]), "total_sell": 1000, "total_buy": 1000,
                  "day_open": float(o[0]), "day_close": 0.0, "day_high": float(np.max(h[:i + 1])),
                  "day_low": float(np.min(l[:i + 1]))}

@@ -11,6 +11,9 @@ one is a single self-contained file in `dist/`, ready to upload to Dhan Cloud. A
 | `dist/of_stock_selector.py` | NIFTY 500 cash stocks. At 11:30 it ranks a bullish top 5 and a bearish top 5 and picks one stock per side. It trades only the side the market's breadth agrees with. Held to 15:15. | 528 trades, 2021 to Feb 2023: 47.7 % win, payoff 1.36, profit factor 1.24, **+₹78 a trade**. Out of sample: +₹92 a trade. | Profitable, but the win rate is below 55 %. The edge comes from the market filter: without it, it lost money. |
 | `dist/of_crude_options.py` | CRUDEOILM ATM option, 1 lot, 18:00–23:00. It **buys** CE or PE with the CRUDEOIL futures order flow. | 790 trades, 2018–2022: 34.4 % win, profit factor 0.66, **−₹42 a trade**. | **No edge found.** Every variant tested lost money. Run it in paper or replay mode only. |
 
+**Also here: `dist/ob_overnight_breakout.py`.** This one is not an order-flow strategy. It is a NIFTY weekly option
+breakout held overnight; see [Overnight Breakout](#overnight-breakout-ob_overnight_breakoutpy) at the end.
+
 These are honest numbers, and the evidence is modest. The index strategy's full-sample edge is about 2.2 standard
 errors from zero. Its out-of-sample edge alone (136 trades) is not statistically different from zero. Options were
 priced with a model, because the archive has no option prices. **Run the replay mode on Dhan Cloud before anything
@@ -401,3 +404,121 @@ research/                  datasets and backtests (not uploaded)
   volume classification.
 
 *Not investment advice. Backtests are estimates; paper-trade before risking money.*
+
+
+---
+
+# Overnight Breakout (`ob_overnight_breakout.py`)
+
+This strategy follows the rules from the video you sent. Its premise is that NIFTY makes most of its gains
+overnight, not during the session.
+
+## The rules, as coded
+
+| Step | What the strategy does |
+|---|---|
+| 09:20 | It picks the NIFTY weekly **CE and PE whose premium is closest to ₹62.5**, and only inside **₹50–75**. Weekly means the nearest expiry at least one day away. On an expiry day (Tuesday) that is next week's, because today's options expire before tomorrow's exit. If no option of a side is in the range, that side sits out the day. |
+| Buy-stop | It places a buy-stop **50 % above** each option's 09:20 price. Example: ₹60 becomes a buy at ₹90. Live, this is a STOP_LOSS BUY order at the exchange, with its limit 3 % above the trigger. |
+| Stop | Once bought, an exchange stop-loss goes **50 % below the buy price** (₹90 → ₹45). There is no target. |
+| Overnight | A position still open at the close is carried overnight (product `MARGIN`) and **sold the next trading day at 09:25**. Its 50 % stop is placed again at 09:15. If the option opens below the stop, it is sold at the open. |
+| Repeat | Each side trades at most once a day. If the CE is stopped out and the PE breaks out later, the PE is bought too. Buy-stops still unfilled at 15:25 are cancelled. |
+
+Everything in the table is a setting at the top of the file: `TARGET_PREMIUM`, `PREMIUM_MIN` / `PREMIUM_MAX`,
+`BREAKOUT_PCT`, `STOP_PCT`, `SELECT_TIME`, `EXIT_TIME`, `ENTRY_END`, `LOTS`, `TRADE_CE` / `TRADE_PE`.
+
+## Dhan Cloud setup
+
+1. Upload `dist/ob_overnight_breakout.py` as the strategy's only file (or rename it `main.py`). The dependencies
+   and the `{{CLIENT_ID}}` / `{{ACCESS_TOKEN}}` placeholders are the same as for the other files.
+2. **Schedule: Mon–Fri at 09:10.** Start it before 09:15 so it can sell yesterday's position at 09:25.
+3. **Log in to Dhan Cloud before 09:00.** The token then lasts the whole session. If the token runs out during
+   the session, the buy-stops are cancelled at that time.
+4. Start in paper mode (`DRY_RUN = True`, the default). To go live, set `DRY_RUN = False` and leave the Global
+   Variable `DRY_RUN` unset or `false`.
+
+**How long it runs (credits).** It stops by itself when nothing is left to do:
+
+* both sides have bought or are out of play; or
+* the buy-stops expire at 15:25.
+
+On a day where one side never breaks out, it runs from 09:10 to 15:25, about 6¼ h. A live run that holds a
+position stays until 15:30, to chase its exchange stop if that triggers without a fill. It uses one market-feed
+connection.
+
+### Paper mode and the overnight position
+
+Dhan Cloud keeps no files between runs, so a paper run can't remember yesterday's position. Instead, each
+morning it **rebuilds the previous day from Dhan's 1-minute history** using the same rules:
+
+* the closes before 09:20 that it used to pick the options;
+* the buy-stop fill;
+* the stop.
+
+If the position was still open at yesterday's close, the run carries it in and sells it at 09:25. To keep this
+exact, paper mode also picks its options from the 1-minute closes. It reads them about 20 s after 09:20, once the
+history API has them. It also logs what the live option chain would have picked (`CHAIN CHECK`).
+
+Because a paper run is settled from history, it can stop early even while it holds a paper position. The
+position's later stop is still applied the next morning. The rebuild doesn't know whether yesterday's run
+actually ran: on your first day it may settle a trade from the day before.
+
+### Live mode
+
+* Carried positions are read from Dhan's positions API: long NIFTY options under product `MARGIN`. Their cost
+  price comes from Dhan.
+* Every order carries the tag `OBNB1`. After a restart, the strategy picks up its resting buy-stops and its
+  open positions from today's tagged orders.
+* If Dhan rejects the exchange buy-stop (for example because of price-band rules), the strategy watches the
+  price itself and buys with a limit order at the trigger (`BUY_STOP_MODE = "watch"` does this always).
+* A Dhan stop order lasts only for the day. Overnight there is **no stop**, and a gap past the stop is sold at
+  the next open.
+
+## Risk, before you go live
+
+* **One lot loses about ₹2,900–3,100 at the 50 % stop.** NIFTY's lot is 65, and the entry is about ₹90–110.
+  Overnight the loss can be larger: the option can open far below the stop. `DAILY_LOSS_CAP` is off by default
+  (`0`), because the method's own risk is its stop. This is above the ₹2,000 per strategy you set for the
+  others.
+* **The time value an option loses overnight works against the index's overnight gain.** It is worst over
+  weekends: a Friday position pays three days of time decay. In the offline simulation, a Friday PE bought at
+  ₹93.90 opened Monday at ₹18.95. Replay variant 4 shows what skipping the weekend carry would change.
+* **The premise, on recent data.** NIFTY 50 daily data from 19 Dec 2024 to 18 Dec 2026 (492 sessions, NSE
+  Bhavcopy) splits like this:
+
+  | Part of the day | NIFTY points |
+  |---|---|
+  | Overnight (close → next open) | **+2,721** |
+  | Intraday (open → close) | **−945** |
+
+  So the premise holds for the index in these two years. This says nothing yet about the option trade: the
+  replay answers that.
+
+## Replay first
+
+Set `REPLAY_DAYS = 40`, run it once (it sends no orders) and send the log. The replay uses Dhan's real 1-minute
+option prices:
+
+* expired weeklies from the expired-options API;
+* the current weekly from its listed contract.
+
+Each position is settled on the next session's 09:25 price. The log has:
+
+* `REPLAY TRADE`: one line per trade, splitting each overnight position into buy → close and close → next-day
+  exit;
+* `REPLAY INDEX`: the index's own overnight / intraday points;
+* `REPLAY RESULT`: one line for each of four variants:
+
+  | # | Variant |
+  |---|---|
+  | 1 | As configured |
+  | 2 | Sold at 15:20 the same day: is the overnight hold what pays? |
+  | 3 | No stop |
+  | 4 | No weekend / holiday carry |
+
+It takes about 10–20 minutes, mostly history calls at 1 per second. As with the index strategy, check the
+`REPLAY expiry check` line. If it says the premiums look one expiry too far, set
+`REPLAY_EXPIRY_CODE_NEAREST = 0`.
+
+Tests: `python -m pytest -q tests/test_overnight.py`. They cover the rules, and paper and live sessions on two
+consecutive days (the overnight carry included), with restarts, rejected buy-stops, the kill switch, the token
+expiry, the replay and the merged single file.

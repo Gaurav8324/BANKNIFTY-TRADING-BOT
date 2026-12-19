@@ -317,7 +317,13 @@ class Runtime:
             rtlog.critical("CLIENT_ID / ACCESS_TOKEN not available. On Dhan Cloud they are filled in when the run "
                            "starts; for local runs see README. Stopping.")
             return False
-        from dhanhq import DhanContext, dhanhq
+        try:
+            from dhanhq import DhanContext, dhanhq
+        except ImportError:
+            rtlog.critical("The installed dhanhq package is too old (it has no DhanContext). In the strategy's "
+                           "Dependencies (PIP) tab add: dhanhq==2.3.0 pandas==2.3.3 numpy==2.3.5 requests==2.34.2 "
+                           "websockets==15.0.1, then deploy again. Stopping.")
+            return False
         self.broker = Broker(dhanhq(DhanContext(self.client_id, self.token)), c, now=self.clock.ts)
         r = self.broker.fund_limits()
         if not r.ok:
@@ -410,7 +416,7 @@ class Runtime:
         when a run starts, so a running strategy cannot get a new one."""
         f = self.live.fatal
         if f in TOKEN_FEED_CODES:
-            return "the market feed was closed with code %s (%s)" % (f, DISCONNECT_REASONS.get(f, ""))
+            return "the market feed was closed with reason %s (%s)" % (f, DISCONNECT_REASONS.get(f, ""))
         b = self.broker
         if b is None or not b.auth_streak:
             return ""
@@ -450,7 +456,7 @@ class Runtime:
         self.feed.start()
 
     def subscriptions(self):
-        """[(segment, security_id, request code)] subscribed at start (the strategy registers them in
+        """[(segment, security_id, request type)] subscribed at start (the strategy registers them in
         setup_instruments)."""
         return []
 

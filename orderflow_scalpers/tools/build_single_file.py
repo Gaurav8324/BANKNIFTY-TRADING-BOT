@@ -8,12 +8,13 @@ writes
     dist/of_index_options.py    NIFTY / BANKNIFTY ATM options (index_options.py)
     dist/of_crude_options.py    CRUDEOILM ATM options (crude_options.py)
     dist/of_stock_selector.py   NIFTY 500 stock selector (stock_selector.py)
+    dist/ob_overnight_breakout.py  NIFTY weekly option 50 % breakout held overnight (overnight_breakout.py)
 
 Layout of a merged file: the strategy's header and CONFIG block first (edited exactly as in the module), then the
 shared modules in dependency order, then the strategy code. Imports between our own modules are removed (all
 names live in one namespace), so the build refuses to merge modules that define the same top-level name. It also
 refuses anything Dhan Cloud's code scanner blocks (globals(), getattr(), setattr(), eval(), exec(), __import__,
-subprocess, os.environ, getenv, import lines naming "code").
+subprocess, os.environ, getenv, the word "code", lines with import or from and "code").
 """
 
 import ast
@@ -24,13 +25,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SHARED = ["ofcore", "rules", "broker", "data", "feed", "risk", "orders", "runtime"]
 STRATEGIES = {"index_options": "of_index_options.py", "crude_options": "of_crude_options.py",
-              "stock_selector": "of_stock_selector.py"}
+              "stock_selector": "of_stock_selector.py", "overnight_breakout": "ob_overnight_breakout.py"}
 OWN = sorted(set(SHARED) | set(STRATEGIES))
 INTRA = re.compile(r"^from (%s) import .*$" % "|".join(OWN))
 OWN_ANYWHERE = re.compile(r"^\s*(from (%s) import|import (%s)\b)" % ("|".join(OWN), "|".join(OWN)))
 BLOCKED = [re.compile(p) for p in (r"\bglobals\s*\(", r"\bgetattr\s*\(", r"\bsetattr\s*\(", r"\beval\s*\(",
                                     r"\bexec\s*\(", r"__import__", r"\bsubprocess\b", r"os\.environ",
-                                    r"\bgetenv\b", r"^\s*(import|from)\b.*\bcode\b")]
+                                    r"\bgetenv\b", r"\bcode\b", r"(?i)\b(import|from)\b.*code")]
 CONFIG_END = "\n_CONFIG = {"
 GUARD = 'if __name__ == "__main__":\n    run()'
 TEST_MODULE_NAME = "ofs_single_file_under_test"

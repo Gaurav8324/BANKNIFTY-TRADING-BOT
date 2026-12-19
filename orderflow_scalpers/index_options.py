@@ -124,7 +124,7 @@ API_BAR_WAIT_SECONDS = 75          # ... and skipped if neither source has it by
 CHECK_DHAN_KILL_SWITCH = True
 KILL_SWITCH_REFRESH_LEAD_SECONDS = 15
 
-# --- Dhan Cloud variables (filled in when the run starts; never hardcode secrets) ---------------------------------------
+# --- Dhan Cloud variables (filled in when the run starts; never write secrets in) ---------------------------------------
 CLIENT_ID = "{{CLIENT_ID}}"
 ACCESS_TOKEN = "{{ACCESS_TOKEN}}"
 TRADING_ENABLED_VAR = "{{TRADING_ENABLED}}"     # Global Variable: "true" / "false"
@@ -715,10 +715,10 @@ class OptionBook:
             if not ser:
                 return None, "no listed option bars"
             return ser, (k, exp, "listed", con.lot_size)
-        code = rank - 1 + int(rt.cfg.REPLAY_EXPIRY_CODE_NEAREST)
+        exp_no = rank - 1 + int(rt.cfg.REPLAY_EXPIRY_CODE_NEAREST)
         flag = "WEEK" if kind == "WEEK" else "MONTH"
-        atm = self._get(("roll", u.name, day, flag, code, "ATM", right),
-                        lambda: self._rolling(u, day, flag, code, "ATM", right))
+        atm = self._get(("roll", u.name, day, flag, exp_no, "ATM", right),
+                        lambda: self._rolling(u, day, flag, exp_no, "ATM", right))
         if not atm or end not in atm:
             return None, "no expired-option bars"
         strike = atm[end][4]
@@ -736,15 +736,15 @@ class OptionBook:
                 continue
             for s in ([self.sign.get(right)] if self.sign.get(right) else [1, -1]):
                 lab = "ATM%+d" % (j * s)
-                ser = self._get(("roll", u.name, day, flag, code, lab, right),
-                                lambda lab=lab: self._rolling(u, day, flag, code, lab, right))
+                ser = self._get(("roll", u.name, day, flag, exp_no, lab, right),
+                                lambda lab=lab: self._rolling(u, day, flag, exp_no, lab, right))
                 hits = {m: v for m, v in (ser or {}).items() if abs(v[4] - strike) < 1e-6}
                 if hits:
                     self.sign[right] = s
                     for m, v in hits.items():
                         out.setdefault(m, v[:4])
                     break
-        return out, (strike, exp, "expired code %d" % code, lot)
+        return out, (strike, exp, "expired exp_no %d" % exp_no, lot)
 
     def lot(self, u):
         listed = self.exp[u.name][2]
@@ -760,13 +760,13 @@ class OptionBook:
         bars, res = fetch_bars(self.rt.broker, con, int_day(d), int_day(d), self.rt.clock.ts())
         return {b[1]: (b[2], b[3], b[4], b[5]) for b in bars if b[0] == d}
 
-    def _rolling(self, u, d, flag, code, label, right):
+    def _rolling(self, u, d, flag, exp_no, label, right):
         day = int_day(d)
-        r = self.rt.broker.rolling_option(u.spot.security_id, "NSE_FNO", "OPTIDX", flag, code, label,
+        r = self.rt.broker.rolling_option(u.spot.security_id, "NSE_FNO", "OPTIDX", flag, exp_no, label,
                                           "CALL" if right == "CE" else "PUT", day.isoformat(),
                                           (day + timedelta(days=1)).isoformat())
         if not r.ok:
-            log.warning("REPLAY expired options %s %s %s %s code %d: %s", u.name, day, label, right, code, r.short())
+            log.warning("REPLAY expired options %s %s %s %s exp_no %d: %s", u.name, day, label, right, exp_no, r.short())
             return None
         ser = parse_rolling(r.data, right)
         if ser is None:

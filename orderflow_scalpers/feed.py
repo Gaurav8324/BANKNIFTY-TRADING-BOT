@@ -1,9 +1,9 @@
 """
 feed.py - DhanHQ v2 market feed (WebSocket) and the live per-minute order-flow state.
 
-* MarketFeed: wss://api-feed.dhan.co (binary, little-endian). Full packets (code 8, 162 bytes: LTP, LTQ, LTT,
+* MarketFeed: wss://api-feed.dhan.co (binary, little-endian). Full packets (type 8, 162 bytes: LTP, LTQ, LTT,
   ATP, volume, total buy / sell quantity, OI, 5-level depth) for everything traded or measured; Ticker
-  packets (code 2) for indices.
+  packets (type 2) for indices.
 * LiveState: latest quote per instrument and, for the instruments that need them, closed 1-minute bars
   built from the feed: OHLC, volume (from the cumulative day volume in each packet, so a short disconnect
   loses no volume: it lands in the first minute after it), and the TICK delta: every traded quantity is
@@ -41,14 +41,14 @@ _DEPTH5 = struct.Struct("<iiHHff")
 
 
 def parse_market_feed(buf):
-    """Split and decode one WebSocket message from the market feed."""
+    """Split one WebSocket message of the market feed into packets."""
     out = []
     i, n = 0, len(buf)
     while i + 8 <= n:
-        code = buf[i]
+        pkt = buf[i]
         seg = buf[i + 3]
         sid = struct.unpack_from("<i", buf, i + 4)[0]
-        size = FEED_SIZES.get(code)
+        size = FEED_SIZES.get(pkt)
         if size is None:
             hdr_len = struct.unpack_from("<H", buf, i + 1)[0]
             size = hdr_len if 8 <= hdr_len <= n - i else 0
@@ -56,17 +56,17 @@ def parse_market_feed(buf):
                 break
         if i + size > n:
             break
-        p = {"code": code, "segment": SEG_NAME.get(seg, str(seg)), "security_id": str(sid)}
-        if code == 2:
+        p = {"pkt": pkt, "segment": SEG_NAME.get(seg, str(seg)), "security_id": str(sid)}
+        if pkt == 2:
             p["ltp"], p["ltt"] = _TICK.unpack_from(buf, i + 8)
-        elif code == 4:
+        elif pkt == 4:
             (p["ltp"], p["ltq"], p["ltt"], p["atp"], p["volume"], p["total_sell"], p["total_buy"],
              p["day_open"], p["day_close"], p["day_high"], p["day_low"]) = _QUOTE.unpack_from(buf, i + 8)
-        elif code == 5:
+        elif pkt == 5:
             p["oi"] = struct.unpack_from("<i", buf, i + 8)[0]
-        elif code == 6:
+        elif pkt == 6:
             p["prev_close"], p["prev_oi"] = _TICK.unpack_from(buf, i + 8)
-        elif code == 8:
+        elif pkt == 8:
             (p["ltp"], p["ltq"], p["ltt"], p["atp"], p["volume"], p["total_sell"], p["total_buy"], p["oi"],
              p["oi_high"], p["oi_low"], p["day_open"], p["day_close"], p["day_high"],
              p["day_low"]) = _FULL.unpack_from(buf, i + 8)
@@ -76,7 +76,7 @@ def parse_market_feed(buf):
                 bids.append((bp, bq, bo))
                 asks.append((ap, aq, ao))
             p["bids"], p["asks"] = bids, asks
-        elif code == 50:
+        elif pkt == 50:
             p["reason"] = struct.unpack_from("<h", buf, i + 8)[0]
         out.append(p)
         i += size
@@ -167,8 +167,8 @@ class LiveState:
         recv = self.clock.ts() if recv is None else recv
         with self.lock:
             for p in packets:
-                code = p["code"]
-                if code == 50:
+                pkt = p["pkt"]
+                if pkt == 50:
                     reason = int(p.get("reason", 0))
                     flog.error("Market feed disconnect packet: %s %s", reason, DISCONNECT_REASONS.get(reason, ""))
                     if reason in FATAL_DISCONNECTS:
@@ -181,17 +181,17 @@ class LiveState:
                 it.recv_ts = recv
                 if not it.first_ts:
                     it.first_ts = recv
-                if code == 2:
+                if pkt == 2:
                     ltp = float(p["ltp"])
                     if ltp > 0:
                         it.ltp, it.ltt = ltp, p["ltt"]
                         if it.bars:
                             self._minute(it, self._event_ts(p["ltt"], recv), ltp, 0.0, 0)
-                elif code in (4, 8):
+                elif pkt in (4, 8):
                     self._on_trade_packet(it, p, recv)
-                elif code == 5:
+                elif pkt == 5:
                     it.oi = p["oi"]
-                elif code == 6:
+                elif pkt == 6:
                     it.prev_close = p["prev_close"]
 
     def _on_trade_packet(self, it, p, recv):
