@@ -27,6 +27,7 @@ import runtime  # noqa: E402
 import crude_options  # noqa: E402
 import index_options  # noqa: E402
 import stock_selector  # noqa: E402
+import overnight_breakout  # noqa: E402
 
 STOCKS = {"UNIVERSE": "LIST", "UNIVERSE_SYMBOLS": ["STK%02d" % k for k in range(30)], "MIN_TURNOVER": 1e7}
 
@@ -465,7 +466,7 @@ def test_single_file_stocks_live(tools_path):
     assert flat(day)
 
 
-@pytest.mark.parametrize("mod", [index_options, crude_options, stock_selector])
+@pytest.mark.parametrize("mod", [index_options, crude_options, stock_selector, overnight_breakout])
 def test_config_dict_lists_every_setting(mod):
     """_CONFIG (what the strategy actually reads) names every assignment of the CONFIG block, with its value."""
     src = open(mod.__file__, encoding="utf-8").read()
@@ -481,7 +482,8 @@ def test_config_dict_lists_every_setting(mod):
         runtime.build_config(mod._CONFIG, {"NOT_A_SETTING": 1})
 
 
-@pytest.mark.parametrize("name", ["of_index_options.py", "of_crude_options.py", "of_stock_selector.py"])
+@pytest.mark.parametrize("name", ["of_index_options.py", "of_crude_options.py", "of_stock_selector.py",
+                                  "ob_overnight_breakout.py"])
 def test_dist_files_are_uploadable(tools_path, name):
     import build_single_file as B
     B.build()

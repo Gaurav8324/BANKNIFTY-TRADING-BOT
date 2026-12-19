@@ -2996,19 +2996,26 @@ class OrderManager:
                     return str(q.data["orderId"])
         return ""
 
+    def product_names(self):
+        """productType values the positions API may report for this manager's product."""
+        if str(self.product).upper() == "INTRADAY":
+            return ("INTRADAY", "INTRA", "MIS")
+        return (str(self.product).upper(), "MARGIN", "NRML", "CARRYFORWARD")
+
     def net_qty(self, security_id):
-        """Signed net quantity of the INTRADAY position in a security (None when positions are unavailable or in
-        DRY_RUN). Positive: long, negative: short."""
+        """Signed net quantity of the position in a security for this manager's product (INTRADAY, or MARGIN for
+        carry-forward), None when positions are unavailable or in DRY_RUN. Positive: long, negative: short."""
         if self.dry:
             return None
         r = self.broker.positions()
         if not r.ok:
             return None
         net = 0
+        names = self.product_names()
         for p in r.data or []:
             if str(p.get("securityId")) != str(security_id):
                 continue
-            if str(p.get("productType", "INTRADAY")).upper() not in ("INTRADAY", "INTRA", "MIS"):
+            if str(p.get("productType", "INTRADAY")).upper() not in names:
                 continue
             try:
                 net += int(float(p.get("netQty") or 0))
