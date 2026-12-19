@@ -100,7 +100,7 @@ HISTORY_WAIT_SECONDS = 20          # paper: the 09:19 bars are read from the his
 CHECK_DHAN_KILL_SWITCH = True
 KILL_SWITCH_REFRESH_LEAD_SECONDS = 15
 
-# --- Dhan Cloud variables (filled in when the run starts; never hardcode secrets) ---------------------------------------
+# --- Dhan Cloud variables (filled in when the run starts; never write secrets in) ---------------------------------------
 CLIENT_ID = "{{CLIENT_ID}}"
 ACCESS_TOKEN = "{{ACCESS_TOKEN}}"
 TRADING_ENABLED_VAR = "{{TRADING_ENABLED}}"     # Global Variable: "true" / "false"
@@ -1496,16 +1496,16 @@ class RateLimiter:
 
 
 class ApiResult:
-    __slots__ = ("ok", "data", "code", "message", "http_status", "kind")
+    __slots__ = ("ok", "data", "err_no", "message", "http_status", "kind")
 
-    def __init__(self, ok, data=None, code="", message="", http_status=0, kind=""):
-        self.ok, self.data, self.code, self.message = ok, data, code, message
+    def __init__(self, ok, data=None, err_no="", message="", http_status=0, kind=""):
+        self.ok, self.data, self.err_no, self.message = ok, data, err_no, message
         self.http_status, self.kind = http_status, kind   # kind: auth|rate|transient|not_subscribed|input|...
 
     def short(self):
         if self.ok:
             return "ok"
-        return "%s %s %s (http %s)" % (self.kind, self.code, (self.message or "")[:160], self.http_status)
+        return "%s %s %s (http %s)" % (self.kind, self.err_no, (self.message or "")[:160], self.http_status)
 
 
 def _first(x):
@@ -1567,7 +1567,7 @@ class Broker:
 
     @staticmethod
     def _error_fields(obj):
-        """Pull (code, message) out of the various Dhan error shapes."""
+        """Pull (error number, message) out of the various Dhan error shapes."""
         if isinstance(obj, dict):
             if obj.get("errorCode") or obj.get("error_code"):
                 return (str(obj.get("errorCode") or obj.get("error_code")),
@@ -1595,36 +1595,36 @@ class Broker:
             if isinstance(data, dict) and "data" in data and "status" in data and len(data) <= 3:
                 if str(data.get("status")).lower() == "success":
                     return ApiResult(True, data.get("data"), http_status=hs)
-                code, msg = self._error_fields(data)
-                return self._classify(code, msg or str(data)[:300], hs)
+                err_no, msg = self._error_fields(data)
+                return self._classify(err_no, msg or str(data)[:300], hs)
             return ApiResult(True, data, http_status=hs)
-        code, msg = self._error_fields(resp.get("raw"))
-        if not code:
-            code, msg2 = self._error_fields({"remarks": resp.get("remarks")})
+        err_no, msg = self._error_fields(resp.get("raw"))
+        if not err_no:
+            err_no, msg2 = self._error_fields({"remarks": resp.get("remarks")})
             msg = msg or msg2
         if not msg:
             msg = str(resp.get("remarks") or resp.get("raw") or "")[:300]
-        return self._classify(code, msg, hs)
+        return self._classify(err_no, msg, hs)
 
-    def _classify(self, code, msg, hs):
-        code = (code or "").strip()
-        if code in AUTH_CODES or hs in (401, 403):
+    def _classify(self, err_no, msg, hs):
+        err_no = (err_no or "").strip()
+        if err_no in AUTH_CODES or hs in (401, 403):
             kind = "auth"
-        elif code in RATE_CODES or hs == 429:
+        elif err_no in RATE_CODES or hs == 429:
             kind = "rate"
-        elif code in NOT_SUBSCRIBED_CODES:
+        elif err_no in NOT_SUBSCRIBED_CODES:
             kind = "not_subscribed"
-        elif code in TRANSIENT_CODES or hs >= 500 or hs == 0:
+        elif err_no in TRANSIENT_CODES or hs >= 500 or hs == 0:
             kind = "transient"          # hs == 0: network error / timeout inside the SDK
-        elif code == "DH-905":
+        elif err_no == "DH-905":
             kind = "input"
-        elif code == "DH-906":
+        elif err_no == "DH-906":
             kind = "order"
-        elif code == "DH-907":
+        elif err_no == "DH-907":
             kind = "data"
         else:
             kind = "unknown"
-        return ApiResult(False, None, code, msg, hs, kind)
+        return ApiResult(False, None, err_no, msg, hs, kind)
 
     def call(self, category, fn, *args, idempotent=True, retries=3, **kwargs):
         attempt = 0
@@ -2247,9 +2247,9 @@ def expiry_pattern(dates):
 """
 feed.py - DhanHQ v2 market feed (WebSocket) and the live per-minute order-flow state.
 
-* MarketFeed: wss://api-feed.dhan.co (binary, little-endian). Full packets (code 8, 162 bytes: LTP, LTQ, LTT,
+* MarketFeed: wss://api-feed.dhan.co (binary, little-endian). Full packets (type 8, 162 bytes: LTP, LTQ, LTT,
   ATP, volume, total buy / sell quantity, OI, 5-level depth) for everything traded or measured; Ticker
-  packets (code 2) for indices.
+  packets (type 2) for indices.
 * LiveState: latest quote per instrument and, for the instruments that need them, closed 1-minute bars
   built from the feed: OHLC, volume (from the cumulative day volume in each packet, so a short disconnect
   loses no volume: it lands in the first minute after it), and the TICK delta: every traded quantity is
@@ -2287,14 +2287,14 @@ _DEPTH5 = struct.Struct("<iiHHff")
 
 
 def parse_market_feed(buf):
-    """Split and decode one WebSocket message from the market feed."""
+    """Split one WebSocket message of the market feed into packets."""
     out = []
     i, n = 0, len(buf)
     while i + 8 <= n:
-        code = buf[i]
+        pkt = buf[i]
         seg = buf[i + 3]
         sid = struct.unpack_from("<i", buf, i + 4)[0]
-        size = FEED_SIZES.get(code)
+        size = FEED_SIZES.get(pkt)
         if size is None:
             hdr_len = struct.unpack_from("<H", buf, i + 1)[0]
             size = hdr_len if 8 <= hdr_len <= n - i else 0
@@ -2302,17 +2302,17 @@ def parse_market_feed(buf):
                 break
         if i + size > n:
             break
-        p = {"code": code, "segment": SEG_NAME.get(seg, str(seg)), "security_id": str(sid)}
-        if code == 2:
+        p = {"pkt": pkt, "segment": SEG_NAME.get(seg, str(seg)), "security_id": str(sid)}
+        if pkt == 2:
             p["ltp"], p["ltt"] = _TICK.unpack_from(buf, i + 8)
-        elif code == 4:
+        elif pkt == 4:
             (p["ltp"], p["ltq"], p["ltt"], p["atp"], p["volume"], p["total_sell"], p["total_buy"],
              p["day_open"], p["day_close"], p["day_high"], p["day_low"]) = _QUOTE.unpack_from(buf, i + 8)
-        elif code == 5:
+        elif pkt == 5:
             p["oi"] = struct.unpack_from("<i", buf, i + 8)[0]
-        elif code == 6:
+        elif pkt == 6:
             p["prev_close"], p["prev_oi"] = _TICK.unpack_from(buf, i + 8)
-        elif code == 8:
+        elif pkt == 8:
             (p["ltp"], p["ltq"], p["ltt"], p["atp"], p["volume"], p["total_sell"], p["total_buy"], p["oi"],
              p["oi_high"], p["oi_low"], p["day_open"], p["day_close"], p["day_high"],
              p["day_low"]) = _FULL.unpack_from(buf, i + 8)
@@ -2322,7 +2322,7 @@ def parse_market_feed(buf):
                 bids.append((bp, bq, bo))
                 asks.append((ap, aq, ao))
             p["bids"], p["asks"] = bids, asks
-        elif code == 50:
+        elif pkt == 50:
             p["reason"] = struct.unpack_from("<h", buf, i + 8)[0]
         out.append(p)
         i += size
@@ -2413,8 +2413,8 @@ class LiveState:
         recv = self.clock.ts() if recv is None else recv
         with self.lock:
             for p in packets:
-                code = p["code"]
-                if code == 50:
+                pkt = p["pkt"]
+                if pkt == 50:
                     reason = int(p.get("reason", 0))
                     flog.error("Market feed disconnect packet: %s %s", reason, DISCONNECT_REASONS.get(reason, ""))
                     if reason in FATAL_DISCONNECTS:
@@ -2427,17 +2427,17 @@ class LiveState:
                 it.recv_ts = recv
                 if not it.first_ts:
                     it.first_ts = recv
-                if code == 2:
+                if pkt == 2:
                     ltp = float(p["ltp"])
                     if ltp > 0:
                         it.ltp, it.ltt = ltp, p["ltt"]
                         if it.bars:
                             self._minute(it, self._event_ts(p["ltt"], recv), ltp, 0.0, 0)
-                elif code in (4, 8):
+                elif pkt in (4, 8):
                     self._on_trade_packet(it, p, recv)
-                elif code == 5:
+                elif pkt == 5:
                     it.oi = p["oi"]
-                elif code == 6:
+                elif pkt == 6:
                     it.prev_close = p["prev_close"]
 
     def _on_trade_packet(self, it, p, recv):
@@ -3689,7 +3689,7 @@ class Runtime:
         when a run starts, so a running strategy cannot get a new one."""
         f = self.live.fatal
         if f in TOKEN_FEED_CODES:
-            return "the market feed was closed with code %s (%s)" % (f, DISCONNECT_REASONS.get(f, ""))
+            return "the market feed was closed with reason %s (%s)" % (f, DISCONNECT_REASONS.get(f, ""))
         b = self.broker
         if b is None or not b.auth_streak:
             return ""
@@ -3729,7 +3729,7 @@ class Runtime:
         self.feed.start()
 
     def subscriptions(self):
-        """[(segment, security_id, request code)] subscribed at start (the strategy registers them in
+        """[(segment, security_id, request type)] subscribed at start (the strategy registers them in
         setup_instruments)."""
         return []
 
@@ -4540,20 +4540,20 @@ class PremiumHistory:
         return self.rt.master.option(self.und, expiry, strike, right) if expiry in self.listed else None
 
     # --------------------------------------------------------------- expired options (replay)
-    def _code(self, d, expiry):
+    def _expiry_no(self, d, expiry):
         upcoming = [e for e in self.expiries if e >= d]
         if expiry not in upcoming:
             return None
         return upcoming.index(expiry) + int(self.rt.cfg.REPLAY_EXPIRY_CODE_NEAREST)
 
-    def _rolling(self, d, code, label, right):
+    def _rolling(self, d, exp_no, label, right):
         def fetch():
             r = self.rt.broker.rolling_option(self.spot.security_id, "NSE_FNO", "OPTIDX",
-                                              "WEEK" if self.kind == "WEEK" else "MONTH", code, label,
+                                              "WEEK" if self.kind == "WEEK" else "MONTH", exp_no, label,
                                               "CALL" if right == "CE" else "PUT", d.isoformat(),
                                               (d + timedelta(days=1)).isoformat())
             if not r.ok:
-                log.debug("expired options %s %s %s code %d: %s", d, label, right, code, r.short())
+                log.debug("expired options %s %s %s exp_no %d: %s", d, label, right, exp_no, r.short())
                 return None
             ser = parse_rolling(r.data, right)
             if ser is None:
@@ -4566,14 +4566,14 @@ class PremiumHistory:
                                                   float(ser["strike"][i]), float(ser["iv"][i]),
                                                   float(ser["spot"][i]))
             return out
-        return self._get(("roll", d, code, label, right), fetch)
+        return self._get(("roll", d, exp_no, label, right), fetch)
 
-    def _learn_sign(self, d, code, right):
+    def _learn_sign(self, d, exp_no, right):
         """+1 if "ATM+1" is the next higher strike, -1 if it is the next lower one."""
         if self.sign is not None:
             return self.sign
-        a = self._rolling(d, code, "ATM", right) or {}
-        b = self._rolling(d, code, "ATM+1", right) or {}
+        a = self._rolling(d, exp_no, "ATM", right) or {}
+        b = self._rolling(d, exp_no, "ATM+1", right) or {}
         for m in sorted(set(a) & set(b)):
             diff = b[m][4] - a[m][4]
             if abs(diff) > 1e-6:
@@ -4583,15 +4583,15 @@ class PremiumHistory:
         return None
 
     def _expired_bars(self, d, expiry, strike, right):
-        code = self._code(d, expiry)
-        if code is None:
+        exp_no = self._expiry_no(d, expiry)
+        if exp_no is None:
             self.miss("expiry not in the expiry list")
             return None
-        atm = self._rolling(d, code, "ATM", right)
+        atm = self._rolling(d, exp_no, "ATM", right)
         if not atm:
             self.miss("no expired-option data")
             return None
-        sign = self._learn_sign(d, code, right) or 1
+        sign = self._learn_sign(d, exp_no, right) or 1
         need = {}
         for m, v in atm.items():
             j = int(round((strike - v[4]) / self.step))
@@ -4601,7 +4601,7 @@ class PremiumHistory:
             if abs(j) > 10:                       # Dhan serves ATM-10 .. ATM+10 at most
                 continue
             lab = "ATM" if j == 0 else "ATM%+d" % (j * sign)
-            ser = atm if j == 0 else self._rolling(d, code, lab, right)
+            ser = atm if j == 0 else self._rolling(d, exp_no, lab, right)
             for m, v in (ser or {}).items():
                 if abs(v[4] - strike) < 1e-6:
                     out.setdefault(m, v[:4])

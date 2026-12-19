@@ -705,9 +705,9 @@ class FakeFeed:
             self.cum[ck] += float(v[i]) / 4.0
             ltt = int(ts) + LTT_SHIFT
             if mode == 15:
-                pkts.append({"code": 2, "segment": seg, "security_id": sid, "ltp": px, "ltt": ltt})
+                pkts.append({"pkt": 2, "segment": seg, "security_id": sid, "ltp": px, "ltt": ltt})
                 continue
-            p = {"code": 4 if mode == 17 else 8, "segment": seg, "security_id": sid, "ltp": px, "ltq": 1, "ltt": ltt,
+            p = {"pkt": 4 if mode == 17 else 8, "segment": seg, "security_id": sid, "ltp": px, "ltq": 1, "ltt": ltt,
                  "atp": px, "volume": int(self.cum[ck]), "total_sell": 1000, "total_buy": 1000,
                  "day_open": float(o[0]), "day_close": 0.0, "day_high": float(np.max(h[:i + 1])),
                  "day_low": float(np.min(l[:i + 1]))}

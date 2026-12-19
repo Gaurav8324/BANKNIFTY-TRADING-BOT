@@ -14,7 +14,7 @@ Layout of a merged file: the strategy's header and CONFIG block first (edited ex
 shared modules in dependency order, then the strategy code. Imports between our own modules are removed (all
 names live in one namespace), so the build refuses to merge modules that define the same top-level name. It also
 refuses anything Dhan Cloud's code scanner blocks (globals(), getattr(), setattr(), eval(), exec(), __import__,
-subprocess, os.environ, getenv, import lines naming "code").
+subprocess, os.environ, getenv, the word "code", lines with import or from and "code").
 """
 
 import ast
@@ -31,7 +31,7 @@ INTRA = re.compile(r"^from (%s) import .*$" % "|".join(OWN))
 OWN_ANYWHERE = re.compile(r"^\s*(from (%s) import|import (%s)\b)" % ("|".join(OWN), "|".join(OWN)))
 BLOCKED = [re.compile(p) for p in (r"\bglobals\s*\(", r"\bgetattr\s*\(", r"\bsetattr\s*\(", r"\beval\s*\(",
                                     r"\bexec\s*\(", r"__import__", r"\bsubprocess\b", r"os\.environ",
-                                    r"\bgetenv\b", r"^\s*(import|from)\b.*\bcode\b")]
+                                    r"\bgetenv\b", r"\bcode\b", r"(?i)\b(import|from)\b.*code")]
 CONFIG_END = "\n_CONFIG = {"
 GUARD = 'if __name__ == "__main__":\n    run()'
 TEST_MODULE_NAME = "ofs_single_file_under_test"

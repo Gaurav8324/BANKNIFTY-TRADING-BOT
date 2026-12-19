@@ -410,7 +410,7 @@ class Runtime:
         when a run starts, so a running strategy cannot get a new one."""
         f = self.live.fatal
         if f in TOKEN_FEED_CODES:
-            return "the market feed was closed with code %s (%s)" % (f, DISCONNECT_REASONS.get(f, ""))
+            return "the market feed was closed with reason %s (%s)" % (f, DISCONNECT_REASONS.get(f, ""))
         b = self.broker
         if b is None or not b.auth_streak:
             return ""
@@ -450,7 +450,7 @@ class Runtime:
         self.feed.start()
 
     def subscriptions(self):
-        """[(segment, security_id, request code)] subscribed at start (the strategy registers them in
+        """[(segment, security_id, request type)] subscribed at start (the strategy registers them in
         setup_instruments)."""
         return []
 

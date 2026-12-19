@@ -120,7 +120,7 @@ API_BAR_WAIT_SECONDS = 80
 CHECK_DHAN_KILL_SWITCH = True
 KILL_SWITCH_REFRESH_LEAD_SECONDS = 15
 
-# --- Dhan Cloud variables (filled in when the run starts; never hardcode secrets) ---------------------------------------
+# --- Dhan Cloud variables (filled in when the run starts; never write secrets in) ---------------------------------------
 CLIENT_ID = "{{CLIENT_ID}}"
 ACCESS_TOKEN = "{{ACCESS_TOKEN}}"
 TRADING_ENABLED_VAR = "{{TRADING_ENABLED}}"     # Global Variable: "true" / "false"
@@ -261,7 +261,7 @@ class StockSelector(Runtime):
             try:
                 r = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0", "Accept": "text/csv,*/*"})
                 if r.status_code != 200:
-                    log.warning("NIFTY 500 list from %s: HTTP %s", host, r.status_code)
+                    log.warning("NIFTY 500 list at %s: HTTP %s", host, r.status_code)
                     continue
                 syms = []
                 for row in csv.DictReader(io.StringIO(r.text)):

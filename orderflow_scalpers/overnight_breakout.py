@@ -100,7 +100,7 @@ HISTORY_WAIT_SECONDS = 20          # paper: the 09:19 bars are read from the his
 CHECK_DHAN_KILL_SWITCH = True
 KILL_SWITCH_REFRESH_LEAD_SECONDS = 15
 
-# --- Dhan Cloud variables (filled in when the run starts; never hardcode secrets) ---------------------------------------
+# --- Dhan Cloud variables (filled in when the run starts; never write secrets in) ---------------------------------------
 CLIENT_ID = "{{CLIENT_ID}}"
 ACCESS_TOKEN = "{{ACCESS_TOKEN}}"
 TRADING_ENABLED_VAR = "{{TRADING_ENABLED}}"     # Global Variable: "true" / "false"
@@ -378,20 +378,20 @@ class PremiumHistory:
         return self.rt.master.option(self.und, expiry, strike, right) if expiry in self.listed else None
 
     # --------------------------------------------------------------- expired options (replay)
-    def _code(self, d, expiry):
+    def _expiry_no(self, d, expiry):
         upcoming = [e for e in self.expiries if e >= d]
         if expiry not in upcoming:
             return None
         return upcoming.index(expiry) + int(self.rt.cfg.REPLAY_EXPIRY_CODE_NEAREST)
 
-    def _rolling(self, d, code, label, right):
+    def _rolling(self, d, exp_no, label, right):
         def fetch():
             r = self.rt.broker.rolling_option(self.spot.security_id, "NSE_FNO", "OPTIDX",
-                                              "WEEK" if self.kind == "WEEK" else "MONTH", code, label,
+                                              "WEEK" if self.kind == "WEEK" else "MONTH", exp_no, label,
                                               "CALL" if right == "CE" else "PUT", d.isoformat(),
                                               (d + timedelta(days=1)).isoformat())
             if not r.ok:
-                log.debug("expired options %s %s %s code %d: %s", d, label, right, code, r.short())
+                log.debug("expired options %s %s %s exp_no %d: %s", d, label, right, exp_no, r.short())
                 return None
             ser = parse_rolling(r.data, right)
             if ser is None:
@@ -404,14 +404,14 @@ class PremiumHistory:
                                                   float(ser["strike"][i]), float(ser["iv"][i]),
                                                   float(ser["spot"][i]))
             return out
-        return self._get(("roll", d, code, label, right), fetch)
+        return self._get(("roll", d, exp_no, label, right), fetch)
 
-    def _learn_sign(self, d, code, right):
+    def _learn_sign(self, d, exp_no, right):
         """+1 if "ATM+1" is the next higher strike, -1 if it is the next lower one."""
         if self.sign is not None:
             return self.sign
-        a = self._rolling(d, code, "ATM", right) or {}
-        b = self._rolling(d, code, "ATM+1", right) or {}
+        a = self._rolling(d, exp_no, "ATM", right) or {}
+        b = self._rolling(d, exp_no, "ATM+1", right) or {}
         for m in sorted(set(a) & set(b)):
             diff = b[m][4] - a[m][4]
             if abs(diff) > 1e-6:
@@ -421,15 +421,15 @@ class PremiumHistory:
         return None
 
     def _expired_bars(self, d, expiry, strike, right):
-        code = self._code(d, expiry)
-        if code is None:
+        exp_no = self._expiry_no(d, expiry)
+        if exp_no is None:
             self.miss("expiry not in the expiry list")
             return None
-        atm = self._rolling(d, code, "ATM", right)
+        atm = self._rolling(d, exp_no, "ATM", right)
         if not atm:
             self.miss("no expired-option data")
             return None
-        sign = self._learn_sign(d, code, right) or 1
+        sign = self._learn_sign(d, exp_no, right) or 1
         need = {}
         for m, v in atm.items():
             j = int(round((strike - v[4]) / self.step))
@@ -439,7 +439,7 @@ class PremiumHistory:
             if abs(j) > 10:                       # Dhan serves ATM-10 .. ATM+10 at most
                 continue
             lab = "ATM" if j == 0 else "ATM%+d" % (j * sign)
-            ser = atm if j == 0 else self._rolling(d, code, lab, right)
+            ser = atm if j == 0 else self._rolling(d, exp_no, lab, right)
             for m, v in (ser or {}).items():
                 if abs(v[4] - strike) < 1e-6:
                     out.setdefault(m, v[:4])

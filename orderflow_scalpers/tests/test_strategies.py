@@ -606,7 +606,7 @@ def test_token_dies_with_paper_position_open():
     t = trades(day)
     assert len(t) == 1 and t[0].reason.startswith("access token expired: booked at the last price seen")
     assert t[0].reason.endswith("not a real exit")
-    assert day.cap.find("ACCESS TOKEN no longer valid: the market feed was closed with code 807")
+    assert day.cap.find("ACCESS TOKEN no longer valid: the market feed was closed with reason 807")
     assert end_minute(day) == "21:00"         # stops at once instead of running on without prices
     assert len(day.cap.find("AUTH error")) <= 1
     assert day.cap.find("EOD SUMMARY")
@@ -643,7 +643,7 @@ def test_token_dead_reason_rules():
     strat.live.fatal = 806                                         # Data API not subscribed: not a token problem
     assert strat.token_dead_reason(at(21, 5)) == ""
     strat.live.fatal = 809
-    assert strat.token_dead_reason(at(21, 5)).startswith("the market feed was closed with code 809")
+    assert strat.token_dead_reason(at(21, 5)).startswith("the market feed was closed with reason 809")
     strat.token_exp = None                                         # expiry unknown: two minutes of refusals
     strat.live.fatal = None
     Refusals.auth_streak = 3

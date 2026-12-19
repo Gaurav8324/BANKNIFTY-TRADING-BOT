@@ -109,7 +109,7 @@ API_BAR_WAIT_SECONDS = 80
 CHECK_DHAN_KILL_SWITCH = True
 KILL_SWITCH_REFRESH_LEAD_SECONDS = 15
 
-# --- Dhan Cloud variables (filled in when the run starts; never hardcode secrets) ---------------------------------------
+# --- Dhan Cloud variables (filled in when the run starts; never write secrets in) ---------------------------------------
 CLIENT_ID = "{{CLIENT_ID}}"
 ACCESS_TOKEN = "{{ACCESS_TOKEN}}"
 TRADING_ENABLED_VAR = "{{TRADING_ENABLED}}"

@@ -48,16 +48,16 @@ class RateLimiter:
 
 
 class ApiResult:
-    __slots__ = ("ok", "data", "code", "message", "http_status", "kind")
+    __slots__ = ("ok", "data", "err_no", "message", "http_status", "kind")
 
-    def __init__(self, ok, data=None, code="", message="", http_status=0, kind=""):
-        self.ok, self.data, self.code, self.message = ok, data, code, message
+    def __init__(self, ok, data=None, err_no="", message="", http_status=0, kind=""):
+        self.ok, self.data, self.err_no, self.message = ok, data, err_no, message
         self.http_status, self.kind = http_status, kind   # kind: auth|rate|transient|not_subscribed|input|...
 
     def short(self):
         if self.ok:
             return "ok"
-        return "%s %s %s (http %s)" % (self.kind, self.code, (self.message or "")[:160], self.http_status)
+        return "%s %s %s (http %s)" % (self.kind, self.err_no, (self.message or "")[:160], self.http_status)
 
 
 def _first(x):
@@ -119,7 +119,7 @@ class Broker:
 
     @staticmethod
     def _error_fields(obj):
-        """Pull (code, message) out of the various Dhan error shapes."""
+        """Pull (error number, message) out of the various Dhan error shapes."""
         if isinstance(obj, dict):
             if obj.get("errorCode") or obj.get("error_code"):
                 return (str(obj.get("errorCode") or obj.get("error_code")),
@@ -147,36 +147,36 @@ class Broker:
             if isinstance(data, dict) and "data" in data and "status" in data and len(data) <= 3:
                 if str(data.get("status")).lower() == "success":
                     return ApiResult(True, data.get("data"), http_status=hs)
-                code, msg = self._error_fields(data)
-                return self._classify(code, msg or str(data)[:300], hs)
+                err_no, msg = self._error_fields(data)
+                return self._classify(err_no, msg or str(data)[:300], hs)
             return ApiResult(True, data, http_status=hs)
-        code, msg = self._error_fields(resp.get("raw"))
-        if not code:
-            code, msg2 = self._error_fields({"remarks": resp.get("remarks")})
+        err_no, msg = self._error_fields(resp.get("raw"))
+        if not err_no:
+            err_no, msg2 = self._error_fields({"remarks": resp.get("remarks")})
             msg = msg or msg2
         if not msg:
             msg = str(resp.get("remarks") or resp.get("raw") or "")[:300]
-        return self._classify(code, msg, hs)
+        return self._classify(err_no, msg, hs)
 
-    def _classify(self, code, msg, hs):
-        code = (code or "").strip()
-        if code in AUTH_CODES or hs in (401, 403):
+    def _classify(self, err_no, msg, hs):
+        err_no = (err_no or "").strip()
+        if err_no in AUTH_CODES or hs in (401, 403):
             kind = "auth"
-        elif code in RATE_CODES or hs == 429:
+        elif err_no in RATE_CODES or hs == 429:
             kind = "rate"
-        elif code in NOT_SUBSCRIBED_CODES:
+        elif err_no in NOT_SUBSCRIBED_CODES:
             kind = "not_subscribed"
-        elif code in TRANSIENT_CODES or hs >= 500 or hs == 0:
+        elif err_no in TRANSIENT_CODES or hs >= 500 or hs == 0:
             kind = "transient"          # hs == 0: network error / timeout inside the SDK
-        elif code == "DH-905":
+        elif err_no == "DH-905":
             kind = "input"
-        elif code == "DH-906":
+        elif err_no == "DH-906":
             kind = "order"
-        elif code == "DH-907":
+        elif err_no == "DH-907":
             kind = "data"
         else:
             kind = "unknown"
-        return ApiResult(False, None, code, msg, hs, kind)
+        return ApiResult(False, None, err_no, msg, hs, kind)
 
     def call(self, category, fn, *args, idempotent=True, retries=3, **kwargs):
         attempt = 0
